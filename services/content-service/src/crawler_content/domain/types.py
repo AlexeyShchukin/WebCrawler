@@ -1,7 +1,15 @@
 """Immutable values returned by content extraction."""
 from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
 
 EVENT_ENVELOPE_RESERVE_BYTES = 8192
+
+
+@dataclass(frozen=True, slots=True)
+class KeywordScore:
+    term: str
+    score: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,3 +35,26 @@ class ExtractedPage:
     title_truncated: bool
     text_truncated: bool
     links_truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedPage:
+    page_id: UUID
+    crawl_id: UUID
+    url_id: UUID
+    fetch_attempt: int
+    source_event_id: UUID
+    url: str
+    http_status: int
+    content_type: str
+    content_ref: str
+    fetched_at: datetime
+    state: str
+    title: str | None
+    text: str | None
+    canonical_url: str | None
+    links: tuple[str, ...]
+    keywords: tuple[KeywordScore, ...]
+    title_truncated: bool
+    text_truncated: bool
+    links_truncated: bool
