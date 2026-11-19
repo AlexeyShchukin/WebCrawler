@@ -64,7 +64,8 @@ async def test_prepare_commits_page_ledger_and_keyword_relations(sessions):
         assert page.text_truncated is True
         assert ledger.received_event == event.model_dump(mode="json")
         assert dict(rows) == {"zulu": 0.25, "alpha": 0.75}
-        assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
+        assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.payload["crawl_id"].astext == str(event.crawl_id))) == 0
     assert prepared.links == extracted().links
     assert prepared.keywords == (KeywordScore("alpha", 0.75), KeywordScore("zulu", 0.25))
 

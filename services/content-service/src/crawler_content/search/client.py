@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import UUID
 
 from elasticsearch import ApiError, AsyncElasticsearch
 
@@ -24,6 +25,13 @@ class SearchClient:
     async def close(self) -> None:
         """Release the underlying client's network resources."""
         await self._client.close()
+
+    async def index_document(self, page_id: UUID, fetch_attempt: int, document: dict[str, object]) -> None:
+        """Idempotently write a document fenced by its fetch attempt."""
+        await self._client.index(
+            index=self._index, id=str(page_id), document=document,
+            version=fetch_attempt, version_type="external_gte",
+        )
 
     async def ensure_index(self) -> None:
         """Create the index or validate the index created by another worker."""

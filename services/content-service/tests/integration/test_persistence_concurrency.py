@@ -5,6 +5,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
+from crawler_contracts import FailureCategory
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
@@ -48,7 +49,8 @@ async def test_parallel_duplicate_events_converge(sessions, different_event_ids)
             ProcessedEvent.event_id.in_([item.event_id for item in events]))) == (8 if different_event_ids else 1)
         assert await session.scalar(select(func.count()).select_from(PageKeyword).where(
             PageKeyword.page_id == results[0].page_id)) == 2
-        assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
+        assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.payload["crawl_id"].astext == str(event.crawl_id))) == 0
 
 
 async def test_colliding_url_identity_only_one_crawl_succeeds(sessions):
@@ -174,3 +176,56 @@ async def test_committed_pending_page_resumes_after_raw_object_deletion(sessions
     assert resumed == prepared
     assert resumed.state == "indexing_pending"
     assert resumed.links == ("https://example.test/next",)
+
+@pytest.mark.parametrize("newer_fails", [True, False])
+async def test_prepare_and_fail_competing_generations_keep_newest(sessions, newer_fails):
+    first = page_event()
+    old = first.model_copy(update={"event_id": uuid4(), "fetch_attempt": 2, "content_ref": "old"})
+    new = first.model_copy(update={"event_id": uuid4(), "fetch_attempt": 3, "content_ref": "new"})
+    persistence = ContentPersistence(sessions)
+    initial = await persistence.prepare(first, extracted(), (KeywordScore("initial", 1.0),))
+
+    async def prepare(item):
+        return await persistence.prepare(item, replace(extracted(), text=item.content_ref),
+                                         (KeywordScore(item.content_ref, 1.0),))
+
+    async def fail(item):
+        await persistence.fail(item, FailureCategory.INTERNAL, "Object missing")
+
+    async with sessions() as blocker, blocker.begin():
+        await blocker.scalar(select(Page).where(Page.id == initial.page_id).with_for_update())
+        tasks = [asyncio.create_task(prepare(old) if newer_fails else fail(old)),
+                 asyncio.create_task(fail(new) if newer_fails else prepare(new))]
+        try:
+            for _ in range(200):
+                async with sessions() as observer:
+                    count = await observer.scalar(text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                        "AND wait_event_type='Lock' AND pid <> pg_backend_pid()"
+                    ))
+                if count >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("Both competing transactions did not block on the page row")
+        finally:
+            await blocker.commit()
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    latest = await persistence.load(new)
+    assert (latest.page_id, latest.fetch_attempt, latest.content_ref) == (initial.page_id, 3, "new")
+    if newer_fails:
+        assert (latest.state, latest.text, latest.keywords) == ("failed", None, ())
+    else:
+        assert (latest.state, latest.text, latest.keywords) == (
+            "indexing_pending", "new", (KeywordScore("new", 1.0),))
+    async with sessions() as session:
+        markers = await session.scalar(select(func.count()).select_from(ProcessedEvent).where(
+            ProcessedEvent.event_id.in_([old.event_id, new.event_id])))
+        assert markers == 2
+        failures = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.payload["url_id"].astext == str(first.url_id)))).all()
+        assert all(row.routing_key == "page.failed" for row in failures)
+        assert all(row.payload["fetch_attempt"] == (3 if newer_fails else 2) for row in failures)
+        if newer_fails:
+            assert len(failures) == 1

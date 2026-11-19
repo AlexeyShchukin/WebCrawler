@@ -1,6 +1,7 @@
 ﻿"""Index setup must not hide errors or damage an existing index."""
 
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
 from elastic_transport import ApiResponseMeta, HttpHeaders, NodeConfig
@@ -18,6 +19,17 @@ from crawler_content.settings import ContentSettings
 def api_error(status, error_type):
     meta = ApiResponseMeta(status, "1.1", HttpHeaders(), 0.0, NodeConfig("http", "localhost", 9200))
     return ApiError(error_type, meta, {"error": {"type": error_type}, "status": status})
+
+
+@pytest.mark.asyncio
+async def test_index_document_uses_deterministic_id_and_external_attempt_version():
+    client = MagicMock()
+    client.index = AsyncMock()
+    page_id = uuid4()
+    document = {"text": "committed"}
+    await SearchClient(client, "pages").index_document(page_id, 3, document)
+    client.index.assert_awaited_once_with(index="pages", id=str(page_id), document=document,
+                                          version=3, version_type="external_gte")
 
 
 @pytest.fixture

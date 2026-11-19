@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID
 
 EVENT_ENVELOPE_RESERVE_BYTES = 8192
+LINKS_EVENT_MAX_BYTES = 1048576
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,7 +18,7 @@ class ExtractionLimits:
     max_title_chars: int = 2048
     max_text_chars: int = 1000000
     max_links: int = 1000
-    max_link_payload_bytes: int = 1048576
+    max_link_payload_bytes: int = LINKS_EVENT_MAX_BYTES
 
     def __post_init__(self) -> None:
         if min(self.max_title_chars, self.max_text_chars, self.max_links) <= 0:
