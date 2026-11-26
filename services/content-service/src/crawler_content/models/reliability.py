@@ -27,6 +27,8 @@ class OutboxEvent(Base):
         default=utc_now
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     publish_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_publish_error: Mapped[str | None] = mapped_column(String(1024))
 

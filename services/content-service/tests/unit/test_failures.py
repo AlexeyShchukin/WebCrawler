@@ -93,3 +93,9 @@ def test_mapper_parsing_error_requires_operator():
     result = classify_failure(api_error(400, "mapper_parsing_exception"))
     assert result.disposition is FailureDisposition.OPERATOR
     assert result.detail == ""
+
+
+def test_elasticsearch_transport_timeout_is_retryable():
+    from elastic_transport import ConnectionTimeout
+
+    assert classify_failure(ConnectionTimeout("timeout")).disposition is FailureDisposition.RETRYABLE

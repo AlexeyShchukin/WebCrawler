@@ -7,6 +7,7 @@ from enum import StrEnum
 from botocore.exceptions import ClientError
 from crawler_contracts import FailureCategory
 from elastic_transport import ConnectionError as ElasticConnectionError
+from elastic_transport import ConnectionTimeout as ElasticConnectionTimeout
 from elasticsearch import ApiError
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -76,6 +77,6 @@ def classify_failure(error: Exception) -> FailureDecision:
         )
                                else FailureDisposition.OPERATOR)
     if isinstance(error, (StorageConnectionError, StorageTimeoutError, TimeoutError, PoolTimeoutError,
-                          ElasticConnectionError, OSError)):
+                          ElasticConnectionError, ElasticConnectionTimeout, OSError)):
         return FailureDecision(FailureDisposition.RETRYABLE)
     return FailureDecision(FailureDisposition.OPERATOR)

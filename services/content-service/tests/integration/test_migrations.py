@@ -1,4 +1,4 @@
-"""Content migrations and constraints against a disposable PostgreSQL database."""
+﻿"""Content migrations and constraints against a disposable PostgreSQL database."""
 import asyncio
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -30,11 +30,11 @@ async def engine(isolated_database):
 
 
 async def test_migration_round_trip_and_metadata(engine):
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["0001_content_initial_schema"]
+    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["0002_outbox_retry_schedule"]
     await database_healthcheck(engine)
     async with engine.connect() as connection:
         assert await connection.scalar(text("SELECT current_database()")) != "frontier_db"
-        assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == "0001_content_initial_schema"
+        assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == "0002_outbox_retry_schedule"
         differences = await connection.run_sync(
             lambda sync: compare_metadata(MigrationContext.configure(sync, opts={"compare_server_default": True}), Base.metadata)
         )
@@ -74,3 +74,23 @@ async def test_unique_constraints_and_rollback(engine):
     async with factory() as session:
         assert await session.scalar(select(Keyword.id).where(Keyword.normalized_term == "rolledback")) is None
     assert engine.pool.size() == 2 and engine.pool._max_overflow == 1
+
+
+async def test_outbox_retry_migration_preserves_existing_pending_event(engine):
+    event_id = uuid4()
+    await asyncio.to_thread(command.downgrade, Config("alembic.ini"), "0001_content_initial_schema")
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(
+                "INSERT INTO outbox_events (event_id, exchange_name, routing_key, payload, created_at, publish_attempts) "
+                "VALUES (:event_id, 'crawler.topic', 'page.processed', '{}'::jsonb, now(), 0)"
+            ), {"event_id": event_id})
+        await asyncio.to_thread(command.upgrade, Config("alembic.ini"), "head")
+        async with engine.connect() as connection:
+            row = (await connection.execute(text(
+                "SELECT published_at, next_attempt_at, failed_at, publish_attempts "
+                "FROM outbox_events WHERE event_id = :event_id"
+            ), {"event_id": event_id})).one()
+            assert tuple(row) == (None, None, None, 0)
+    finally:
+        await asyncio.to_thread(command.upgrade, Config("alembic.ini"), "head")

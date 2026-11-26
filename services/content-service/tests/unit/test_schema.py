@@ -48,8 +48,17 @@ def test_migration_matches_model_columns(monkeypatch):
         def create_index(self, name, table, columns, **kwargs):
             Index(name, *(metadata.tables[table].c[column] for column in columns), **kwargs)
 
+        def add_column(self, table, column):
+            metadata.tables[table].append_column(column)
+
     monkeypatch.setattr(module, "op", Recorder())
     module.upgrade()
+    next_path = path.parent / "0002_outbox_retry_schedule.py"
+    next_spec = importlib.util.spec_from_file_location("content_retry_migration", next_path)
+    next_module = importlib.util.module_from_spec(next_spec)
+    next_spec.loader.exec_module(next_module)
+    monkeypatch.setattr(next_module, "op", Recorder())
+    next_module.upgrade()
     assert set(metadata.tables) == set(Base.metadata.tables)
     dialect = postgresql.dialect()
     for name, actual in metadata.tables.items():
