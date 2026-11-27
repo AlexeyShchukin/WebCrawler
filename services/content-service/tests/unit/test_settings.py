@@ -40,3 +40,23 @@ def test_invalid_database_scheme():
 def test_missing_settings():
     with pytest.raises(ValidationError):
         ContentSettings()
+
+@pytest.mark.parametrize("value", [1, 1000])
+def test_keyword_limit_accepts_boundaries(value):
+    assert base(content_max_keywords=value).content_max_keywords == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 1001])
+def test_keyword_limit_rejects_values_outside_bounds(value):
+    with pytest.raises(ValidationError):
+        base(content_max_keywords=value)
+
+
+def test_keyword_limit_default_and_environment(monkeypatch):
+    monkeypatch.delenv("CONTENT_MAX_KEYWORDS", raising=False)
+    assert base().content_max_keywords == 50
+    monkeypatch.setenv("CONTENT_MAX_KEYWORDS", "1000")
+    assert base().content_max_keywords == 1000
+    monkeypatch.setenv("CONTENT_MAX_KEYWORDS", "1001")
+    with pytest.raises(ValidationError):
+        base()

@@ -7,12 +7,17 @@ from uuid import UUID
 
 from elasticsearch import ApiError, AsyncElasticsearch
 
+from crawler_content.schemas import SearchItem, SearchQuery, SearchResponse
 from crawler_content.search.mapping import search_index_mapping
 from crawler_content.settings import ContentSettings
 
 
 class IncompatibleMappingError(RuntimeError):
     """The existing index cannot safely store the expected projection."""
+
+
+class InvalidSearchDocumentError(RuntimeError):
+    """A search hit is missing fields required by the Content projection."""
 
 
 class SearchClient:
@@ -25,6 +30,31 @@ class SearchClient:
     async def close(self) -> None:
         """Release the underlying client's network resources."""
         await self._client.close()
+
+    async def search(self, query: SearchQuery) -> SearchResponse:
+        """Search fixed index fields using bounded, non-DSL user input."""
+        phrase = len(query.q) >= 2 and query.q.startswith('"') and query.q.endswith('"')
+        search_text = query.q[1:-1].strip() if phrase else query.q
+        clauses: dict[str, object] = {
+            "must": {"multi_match": {"query": search_text, "type": "phrase" if phrase else "best_fields",
+                                      "fields": ["title^3", "text", "keywords"]}},
+        }
+        if query.crawl_id is not None:
+            clauses["filter"] = [{"term": {"crawl_id": str(query.crawl_id)}}]
+        result = await self._client.search(
+            index=self._index, query={"bool": clauses}, size=query.limit, from_=query.offset,
+            sort=[{"_score": "desc"}, {"page_id": "asc"}], track_total_hits=True,
+            allow_partial_search_results=False,
+            source_includes=["page_id", "crawl_id", "url", "title"],
+        )
+        hits = result["hits"]
+        try:
+            items = [SearchItem(page_id=hit["_source"]["page_id"], crawl_id=hit["_source"]["crawl_id"],
+                                url=hit["_source"]["url"], title=hit["_source"]["title"], score=hit["_score"])
+                     for hit in hits["hits"]]
+        except KeyError as error:
+            raise InvalidSearchDocumentError("Search document is missing required fields") from error
+        return SearchResponse(items=items, total=hits["total"]["value"], limit=query.limit, offset=query.offset)
 
     async def index_document(self, page_id: UUID, fetch_attempt: int, document: dict[str, object]) -> None:
         """Idempotently write a document fenced by its fetch attempt."""

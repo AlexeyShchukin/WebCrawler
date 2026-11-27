@@ -44,7 +44,7 @@ class ContentSettings(BaseSettings):
     content_max_text_chars: int = Field(default=1000000, gt=0)
     content_max_title_chars: int = Field(default=2048, gt=0)
     content_max_links: int = Field(default=1000, gt=0)
-    content_max_keywords: int = Field(default=50, gt=0)
+    content_max_keywords: int = Field(default=50, ge=1, le=1000)
 
     @model_validator(mode="before")
     @classmethod
