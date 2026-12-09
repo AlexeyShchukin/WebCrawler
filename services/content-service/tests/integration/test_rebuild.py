@@ -1,4 +1,4 @@
-"""Rebuild indexed pages into a dedicated Elasticsearch index."""
+﻿"""Rebuild indexed pages into a dedicated Elasticsearch index."""
 
 import os
 from uuid import uuid4
@@ -252,7 +252,9 @@ async def test_rebuild_paginates_and_can_repeat(rebuild_sessions, monkeypatch):
                                                              "http://127.0.0.1:9200"))
         monkeypatch.setenv("ELASTICSEARCH_INDEX", "nonexistent-active")
         result = await _run(target, 1, pages[0].page_id, "searchable", "some searchable text")
-        assert result == 2
+        assert result.count == 2 and result.index_name == target
+        assert result.index_uuid == (await client.indices.get_settings(index=target, flat_settings=True))[
+            target]["settings"]["index.uuid"]
         with pytest.raises(RebuildError, match="query"):
             await validate_rebuild(sessions, client, target, pages[0].page_id, "searchable", "absent phrase")
         await client.index(index=target, id=str(pages[0].page_id), document={"title": "wrong"})
@@ -378,7 +380,7 @@ async def test_migration_interrupted_run_requires_fresh_target(rebuild_sessions,
         monkeypatch.setattr(module, "publish_batch", original_publish)
         with pytest.raises(RebuildError):
             await _run(interrupted, 1, page.page_id, "text", "text body", create_only=True)
-        assert (await _run(fresh, 1, page.page_id, "text", "text body", create_only=True)) == 1
+        assert (await _run(fresh, 1, page.page_id, "text", "text body", create_only=True)).count == 1
         assert (await client.get(index=old, id="retained"))["_source"] == {"title": "legacy"}
         assert await snapshot_tables(rebuild_sessions) == before
     finally:
@@ -387,6 +389,36 @@ async def test_migration_interrupted_run_requires_fresh_target(rebuild_sessions,
         await client.close()
 
 
+async def test_rebuild_refuses_replaced_index_after_validation(rebuild_sessions, monkeypatch):
+    from crawler_content.search import rebuild as module
+
+    client = AsyncElasticsearch(os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))
+    target = "content-test-" + uuid4().hex
+    original_validate = module.validate_rebuild
+    observed = []
+    try:
+        monkeypatch.setenv("DATABASE_URL", rebuild_sessions.kw["bind"].url.render_as_string(hide_password=False))
+        monkeypatch.setenv("ELASTICSEARCH_URL", os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL",
+                                                             "http://127.0.0.1:9200"))
+        monkeypatch.setenv("ELASTICSEARCH_INDEX", "nonexistent-active")
+
+        async def replace_after_validation(*args):
+            count = await original_validate(*args)
+            observed.append((await client.indices.get_settings(index=target, flat_settings=True))[
+                target]["settings"]["index.uuid"])
+            await client.indices.delete(index=target)
+            await client.indices.create(index=target)
+            return count
+
+        monkeypatch.setattr(module, "validate_rebuild", replace_after_validation)
+        with pytest.raises(RebuildError, match="changed during validation"):
+            await _run(target, 100, None, None, None, create_only=True)
+        current = (await client.indices.get_settings(index=target, flat_settings=True))[
+            target]["settings"]["index.uuid"]
+        assert observed[0] != current
+    finally:
+        await client.options(ignore_status=404).indices.delete(index=target)
+        await client.close()
 
 
 # Each rebuild fixture uses a database migrated independently from the shared database.
@@ -612,7 +644,7 @@ async def test_migration_conflict_after_creation_fails_or_replays(rebuild_sessio
                            version=action["projection_version"], version_type="external")
         release.set()
         if identical:
-            assert (await asyncio.wait_for(task, 10)) == 1
+            assert (await asyncio.wait_for(task, 10)).count == 1
             validation.assert_awaited_once()
         else:
             with pytest.raises(RebuildError, match="different document"):

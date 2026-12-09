@@ -14,7 +14,7 @@ from crawler_content.failures import (
 )
 from crawler_content.schemas import SearchItem, SearchQuery, SearchResponse
 from crawler_content.search.mapping import search_index_mapping
-from crawler_content.settings import ContentSettings
+from crawler_content.settings import ContentSettings, ManagedContentSettings
 
 
 class IncompatibleMappingError(RuntimeError):
@@ -151,6 +151,40 @@ class SearchClient:
         await self.validate_mapping()
         await self.validate_pipelines()
 
+    async def validate_deployment_index(self, expected_uuid: str) -> None:
+        """Validate the existing concrete index without creating or changing it."""
+        resolved = await self._client.indices.resolve_index(
+            name=self._index,
+            allow_no_indices=True,
+            ignore_unavailable=True,
+            expand_wildcards="none",
+        )
+        resolved = getattr(resolved, "body", resolved)
+        indices = resolved.get("indices") if isinstance(resolved, Mapping) else None
+        aliases = resolved.get("aliases", []) if isinstance(resolved, Mapping) else None
+        data_streams = resolved.get("data_streams", []) if isinstance(resolved, Mapping) else None
+        if (not isinstance(resolved, Mapping) or not isinstance(indices, list) or len(indices) != 1
+                or not isinstance(indices[0], Mapping) or indices[0].get("name") != self._index
+                or not isinstance(aliases, list) or aliases or not isinstance(data_streams, list) or data_streams):
+            raise IncompatibleMappingError("Expected one concrete search index")
+
+        async def check_uuid() -> None:
+            response = await self._client.indices.get_settings(index=self._index, flat_settings=True)
+            response = getattr(response, "body", response)
+            if not isinstance(response, Mapping) or len(response) != 1 or self._index not in response:
+                raise IncompatibleMappingError("Search index identity is invalid")
+            info = response[self._index]
+            settings = info.get("settings") if isinstance(info, Mapping) else None
+            if not isinstance(settings, Mapping) or settings.get("index.uuid") != expected_uuid:
+                raise IncompatibleMappingError("Search index identity does not match")
+
+        if not isinstance(expected_uuid, str) or not expected_uuid:
+            raise IncompatibleMappingError("Search index identity is required")
+        await check_uuid()
+        await self.validate_mapping()
+        await self.validate_pipelines()
+        await check_uuid()
+
     async def validate_pipelines(self) -> None:
         """Reject ingest pipelines that can change the stored projection."""
         response = await self._client.indices.get_settings(
@@ -200,7 +234,10 @@ async def open_search_client(settings: ContentSettings) -> AsyncIterator[SearchC
     )
     search = SearchClient(transport, settings.elasticsearch_index)
     try:
-        await search.ensure_index()
+        if isinstance(settings, ManagedContentSettings):
+            await search.validate_deployment_index(settings.elasticsearch_index_uuid)
+        else:
+            await search.ensure_index()
         yield search
     finally:
         await search.close()

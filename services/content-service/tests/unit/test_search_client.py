@@ -1,4 +1,4 @@
-"""Index setup must not hide errors or damage an existing index."""
+﻿"""Index setup must not hide errors or damage an existing index."""
 
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -94,10 +94,48 @@ def setup():
     return client, SearchClient(client, "pages")
 
 
+@pytest.mark.asyncio
+async def test_managed_validation_is_read_only_and_checks_identity(setup):
+    client, search = setup
+    client.indices.resolve_index = AsyncMock(return_value={"indices": [{"name": "pages"}],
+                                                           "aliases": [], "data_streams": []})
+    client.indices.get_settings.return_value = {"pages": {"settings": {"index.uuid": "abc"}}}
+    await search.validate_deployment_index("abc")
+    client.indices.create.assert_not_awaited()
+    client.indices.get_mapping.assert_awaited_once()
+    assert client.indices.get_settings.await_count >= 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolved", [
+    {"indices": [], "aliases": [], "data_streams": []},
+    {"indices": [{"name": "other"}], "aliases": [], "data_streams": []},
+    {"indices": [{"name": "pages"}], "aliases": [{"name": "pages"}], "data_streams": []},
+    {"indices": [{"name": "pages"}], "aliases": [], "data_streams": [{"name": "pages"}]},
+    {"indices": [{"name": "pages"}], "aliases": None, "data_streams": []},
+    {"indices": [{"name": "pages"}], "aliases": [], "data_streams": None},
+    {"indices": [{"name": "pages"}, {"name": "other"}], "aliases": [], "data_streams": []},
+])
+async def test_managed_validation_rejects_ambiguous_targets(setup, resolved):
+    client, search = setup
+    client.indices.resolve_index = AsyncMock(return_value=resolved)
+    with pytest.raises(IncompatibleMappingError):
+        await search.validate_deployment_index("abc")
+    client.indices.create.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_managed_validation_detects_replaced_uuid(setup):
+    client, search = setup
+    client.indices.resolve_index = AsyncMock(return_value={"indices": [{"name": "pages"}]})
+    client.indices.get_settings.side_effect = [
+        {"pages": {"settings": {"index.uuid": "abc"}}},
+        {"pages": {"settings": {"index.uuid": "abc"}}},
+        {"pages": {"settings": {"index.uuid": "different"}}},
+    ]
+    with pytest.raises(IncompatibleMappingError):
+        await search.validate_deployment_index("abc")
+    client.indices.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -227,6 +265,26 @@ def search_settings(**kwargs):
     )
 
 
+@pytest.mark.asyncio
+async def test_managed_open_validates_without_creating_index(monkeypatch):
+    from crawler_content.settings import ManagedContentSettings
+
+    client = MagicMock()
+    client.close = AsyncMock()
+    client.indices.create = AsyncMock()
+    client.indices.resolve_index = AsyncMock(return_value={"indices": [{"name": "pages"}]})
+    client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {"index.uuid": "abc"}}})
+    monkeypatch.setattr("crawler_content.search.client.AsyncElasticsearch", MagicMock(return_value=client))
+    settings = ManagedContentSettings(
+        database_url="postgresql+asyncpg://u:p@localhost/content_db", rabbitmq_url="amqp://localhost/",
+        elasticsearch_url="http://localhost:9200", object_storage_endpoint="http://localhost:9000",
+        object_storage_access_key="key", object_storage_secret_key="secret", object_storage_bucket="bucket",
+        elasticsearch_index="pages", elasticsearch_index_uuid="abc",
+    )
+    async with open_search_client(settings):
+        client.indices.create.assert_not_awaited()
+    client.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio

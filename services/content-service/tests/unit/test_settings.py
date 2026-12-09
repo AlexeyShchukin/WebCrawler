@@ -60,3 +60,33 @@ def test_keyword_limit_default_and_environment(monkeypatch):
     monkeypatch.setenv("CONTENT_MAX_KEYWORDS", "1001")
     with pytest.raises(ValidationError):
         base()
+
+
+def test_managed_settings_require_explicit_index_and_uuid(monkeypatch):
+    from crawler_content.settings import ManagedContentSettings
+
+    monkeypatch.delenv("ELASTICSEARCH_INDEX", raising=False)
+    monkeypatch.delenv("ELASTICSEARCH_INDEX_UUID", raising=False)
+    values = {"database_url": "postgresql+asyncpg://u:p@localhost/content_db", "rabbitmq_url": "amqp://localhost/",
+              "elasticsearch_url": "http://localhost:9200", "object_storage_endpoint": "http://localhost:9000",
+              "object_storage_access_key": "access", "object_storage_secret_key": "secret", "object_storage_bucket": "bucket"}
+    with pytest.raises(ValidationError):
+        ManagedContentSettings(**values)
+    with pytest.raises(ValidationError):
+        ManagedContentSettings(**values, elasticsearch_index="pages")
+    with pytest.raises(ValidationError):
+        ManagedContentSettings(**values, elasticsearch_index_uuid="abc_123")
+    managed = ManagedContentSettings(**values, elasticsearch_index="pages", elasticsearch_index_uuid="abc_123")
+    assert (managed.elasticsearch_index, managed.elasticsearch_index_uuid) == ("pages", "abc_123")
+
+
+@pytest.mark.parametrize("name,uuid", [("", "abc"), ("pages-*", "abc"), ("pages", ""),
+                                       ("pages", "bad uuid")])
+def test_managed_settings_reject_invalid_identity(name, uuid):
+    from crawler_content.settings import ManagedContentSettings
+
+    values = {"database_url": "postgresql+asyncpg://u:p@localhost/content_db", "rabbitmq_url": "amqp://localhost/",
+              "elasticsearch_url": "http://localhost:9200", "object_storage_endpoint": "http://localhost:9000",
+              "object_storage_access_key": "access", "object_storage_secret_key": "secret", "object_storage_bucket": "bucket"}
+    with pytest.raises(ValidationError):
+        ManagedContentSettings(**values, elasticsearch_index=name, elasticsearch_index_uuid=uuid)

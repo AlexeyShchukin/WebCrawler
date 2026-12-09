@@ -53,6 +53,6 @@ For a projection-version migration, add `--migration` to the rebuild command. Ea
    ```
 
 4. The command checks pipeline settings and bulk receipts, refreshes the target, compares its count with indexed PostgreSQL pages, checks every indexed page ID and projection version, verifies the full sample document, and runs both sample searches. For an empty database omit the three sample options. It exits nonzero on any failure. All PostgreSQL and target index writers must remain stopped throughout the rebuild, retries and validation; the command does not enforce this. Keep affected legacy indices frozen as well. If writes resume before a retry, choose a fresh target and begin another maintenance window. Count, ID and version checks do not compare every document's full content.
-5. Keep the freeze in place through cutover. Activation and rollback remain separate operator procedures.
+5. After successful validation, record the concrete index name and `index.uuid` printed by the command. Keep the freeze in place through cutover. Activation with that verified identity and deployment rollback/recovery require the PV5 lifecycle and rehearsal; do not treat this command's success as completing those operations.
 
 This procedure does not automatically delete indices, purge queues, or change page processing state. Deployment wiring remains to be implemented and verified in S9 before this procedure is used.

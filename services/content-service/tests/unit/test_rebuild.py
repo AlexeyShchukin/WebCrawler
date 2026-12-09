@@ -1,4 +1,4 @@
-"""Bounded rebuild bulk and target safety."""
+﻿"""Bounded rebuild bulk and target safety."""
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -13,8 +13,30 @@ def action():
             "document": {"page_id": str(page_id), "title": "sensitive text"}}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    {}, {"other": {"settings": {"index.uuid": "abc"}}},
+    {"target": {"settings": {"index.uuid": "abc"}}, "other": {"settings": {"index.uuid": "def"}}},
+    {"target": {"settings": {}}}, {"target": {"settings": {"index.uuid": ""}}},
+    {"target": {"settings": {"index.uuid": "bad\nvalue"}}},
+    {"target": {"settings": {"index.uuid": 123}}},
+])
+async def test_verified_identity_rejects_missing_ambiguous_or_invalid_values(response):
+    from crawler_content.search.rebuild import read_index_identity
+
+    client = AsyncMock()
+    client.indices.get_settings.return_value = response
+    with pytest.raises(RebuildError):
+        await read_index_identity(client, "target")
 
 
+@pytest.mark.asyncio
+async def test_verified_identity_returns_exact_name_and_uuid():
+    from crawler_content.search.rebuild import read_index_identity
+
+    client = AsyncMock()
+    client.indices.get_settings.return_value = {"target": {"settings": {"index.uuid": "ABC_123-x"}}}
+    assert await read_index_identity(client, "target") == ("target", "ABC_123-x")
 
 
 @pytest.mark.asyncio
@@ -78,13 +100,13 @@ def test_migration_flag_is_passed_to_runner(monkeypatch, capsys):
 
     from crawler_content.search import rebuild as module
 
-    runner = AsyncMock(return_value=0)
+    runner = AsyncMock(return_value=module.RebuildResult(0, "target", "ABC_123-x"))
     monkeypatch.setattr(module, "_run", runner)
     monkeypatch.setattr(sys, "argv", ["rebuild", "--target-index", "target", "--migration"])
     assert module.main() == 0
     assert runner.await_args.kwargs == {"create_only": True}
     output = capsys.readouterr().out
-    assert "0 pages" in output
+    assert "0 pages" in output and "target" in output and "ABC_123-x" in output
     assert "freeze" in output
 
 

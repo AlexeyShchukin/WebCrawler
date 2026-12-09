@@ -83,3 +83,10 @@ class ContentSettings(BaseSettings):
         if not value.startswith("postgresql+asyncpg://"):
             raise ValueError("DATABASE_URL must use postgresql+asyncpg")
         return value
+
+
+class ManagedContentSettings(ContentSettings):
+    """Require the verified concrete search identity for managed deployment."""
+
+    elasticsearch_index: str = Field(min_length=1, max_length=255, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    elasticsearch_index_uuid: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")

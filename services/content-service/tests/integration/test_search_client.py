@@ -63,12 +63,83 @@ async def test_existing_incompatible_index_is_not_recreated(isolated_search_inde
     assert (await client.get(index=index, id=page_id))["_source"]["title"] == "preserve"
 
 
+async def test_deployment_validation_rejects_alias_uuid_mismatch_and_deleted_index(isolated_search_index):
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    index_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    await search.validate_deployment_index(index_uuid)
+    with pytest.raises(IncompatibleMappingError):
+        await search.validate_deployment_index("different")
+    alias = index + "-alias"
+    await client.indices.put_alias(index=index, name=alias)
+    with pytest.raises(IncompatibleMappingError):
+        await SearchClient(client, alias).validate_deployment_index(index_uuid)
+    await client.indices.delete(index=index)
+    with pytest.raises(IncompatibleMappingError):
+        await search.validate_deployment_index(index_uuid)
+    assert not await client.indices.exists(index=index)
 
 
+async def test_managed_open_refuses_missing_and_replaced_index(isolated_search_index):
+    from crawler_content.search.client import open_search_client
+    from crawler_content.settings import ManagedContentSettings
+
+    client, index = isolated_search_index
+    settings = ManagedContentSettings(
+        database_url="postgresql+asyncpg://u:p@localhost/content_db", rabbitmq_url="amqp://localhost/",
+        elasticsearch_url=os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"),
+        elasticsearch_index=index, elasticsearch_index_uuid="expected", object_storage_endpoint="http://localhost:9000",
+        object_storage_access_key="key", object_storage_secret_key="secret", object_storage_bucket="bucket",
+    )
+    with pytest.raises(IncompatibleMappingError):
+        async with open_search_client(settings):
+            pytest.fail("missing index must not be accepted")
+    assert not await client.indices.exists(index=index)
+    await SearchClient(client, index).ensure_index()
+    original_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    settings.elasticsearch_index_uuid = original_uuid
+    async with open_search_client(settings):
+        pass
+    await client.indices.delete(index=index)
+    await SearchClient(client, index).ensure_index()
+    replacement_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    assert replacement_uuid != original_uuid
+    with pytest.raises(IncompatibleMappingError):
+        async with open_search_client(settings):
+            pytest.fail("replacement must not be accepted")
+    assert (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"] == replacement_uuid
 
 
+@pytest.mark.parametrize("setting", ["default_pipeline", "final_pipeline"])
+async def test_deployment_validation_rejects_pipeline_without_changes(isolated_search_index, setting):
+    client, index = isolated_search_index
+    pipeline = index + "-pipeline"
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    index_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    await client.ingest.put_pipeline(id=pipeline, processors=[{"set": {"field": "title", "value": "changed"}}])
+    try:
+        await client.indices.put_settings(index=index, settings={"index": {setting: pipeline}})
+        with pytest.raises(IncompatibleMappingError):
+            await search.validate_deployment_index(index_uuid)
+        settings = await client.indices.get_settings(index=index, flat_settings=True)
+        assert settings[index]["settings"]["index." + setting] == pipeline
+    finally:
+        await client.indices.put_settings(index=index, settings={"index": {setting: "_none"}})
+        await client.ingest.delete_pipeline(id=pipeline)
 
 
+async def test_deployment_validation_rejects_wrong_mapping(isolated_search_index):
+    client, index = isolated_search_index
+    mapping = search_index_mapping()
+    mapping["properties"]["title"] = {"type": "keyword"}
+    await client.indices.create(index=index, mappings=mapping)
+    index_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    with pytest.raises(IncompatibleMappingError):
+        await SearchClient(client, index).validate_deployment_index(index_uuid)
+    assert (await client.indices.get_mapping(index=index))[index]["mappings"]["properties"]["title"] == {
+        "type": "keyword"}
 
 
 @pytest.mark.parametrize("setting", ["default_pipeline", "final_pipeline"])

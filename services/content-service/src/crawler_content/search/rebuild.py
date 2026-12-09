@@ -1,4 +1,4 @@
-"""Rebuild a dedicated search projection from authoritative Content pages."""
+﻿"""Rebuild a dedicated search projection from authoritative Content pages."""
 
 import argparse
 import asyncio
@@ -8,7 +8,7 @@ import sys
 import traceback
 from collections.abc import Mapping, Sequence
 from types import TracebackType
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
 from uuid import UUID
 
 from elastic_transport import ConnectionError as TransportConnectionError
@@ -40,6 +40,26 @@ SessionFactory = async_sessionmaker[AsyncSession]
 
 class RebuildError(RuntimeError):
     """The projection could not be rebuilt safely."""
+
+
+class RebuildResult(NamedTuple):
+    count: int
+    index_name: str
+    index_uuid: str
+
+
+async def read_index_identity(client: AsyncElasticsearch, target: str) -> tuple[str, str]:
+    """Read an unambiguous concrete index identity without exposing backend data."""
+    response = await client.indices.get_settings(index=target, flat_settings=True)
+    response = getattr(response, "body", response)
+    if not isinstance(response, Mapping) or len(response) != 1 or target not in response:
+        raise RebuildError("Unable to verify concrete index identity")
+    info = response[target]
+    settings = info.get("settings") if isinstance(info, Mapping) else None
+    index_uuid = settings.get("index.uuid") if isinstance(settings, Mapping) else None
+    if not isinstance(index_uuid, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", index_uuid) is None:
+        raise RebuildError("Unable to verify concrete index identity")
+    return target, index_uuid
 
 
 def validate_target(target: str, active: str) -> None:
@@ -315,7 +335,7 @@ async def validate_rebuild(sessions: SessionFactory, client: AsyncElasticsearch,
 
 
 async def _run(target: str, batch_size: int, sample_page_id: UUID | None,
-               word: str | None, phrase: str | None, *, create_only: bool = False) -> int:
+               word: str | None, phrase: str | None, *, create_only: bool = False) -> RebuildResult:
     endpoint = os.environ.get("ELASTICSEARCH_URL")
     if not endpoint:
         raise RebuildError("ELASTICSEARCH_URL is required")
@@ -329,10 +349,14 @@ async def _run(target: str, batch_size: int, sample_page_id: UUID | None,
     try:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
         rebuilt = await rebuild(sessions, client, target, active, batch_size, create_only=create_only)
+        before_validation = await read_index_identity(client, target)
         verified = await validate_rebuild(sessions, client, target, sample_page_id, word, phrase)
         if rebuilt != verified:
             raise RebuildError("Rebuild count changed during validation")
-        return verified
+        after_validation = await read_index_identity(client, target)
+        if after_validation != before_validation:
+            raise RebuildError("Rebuild index changed during validation")
+        return RebuildResult(verified, *after_validation)
     finally:
         await client.close()
         await engine.dispose()
@@ -354,7 +378,8 @@ def main() -> int:
         print(f"Rebuild failed ({type(error).__name__}); verify configuration and backend availability.",
               file=sys.stderr)
         return 1
-    print(f"Rebuilt and verified {result} pages. Operator activation is pending.")
+    print(f"Rebuilt and verified {result.count} pages. Operator activation is pending.")
+    print(f"Validated index: {result.index_name}; index.uuid: {result.index_uuid}")
     print("Keep the write freeze in place until cutover.")
     return 0
 
