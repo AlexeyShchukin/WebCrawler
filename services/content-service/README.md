@@ -30,12 +30,29 @@ Invalid parameters return 422. An unavailable required backend returns 503 with 
 Titles, URLs, keywords, and any future highlight content originate from untrusted pages. Consumers that render these strings in HTML must escape them for their output context.
 
 
-## Search index rebuild
+## Search index rebuild procedure
 
-Stop and drain all Content replicas and freeze writes to Content PostgreSQL and the target Elasticsearch index throughout the rebuild, retries and validation. Retain the active index and pending broker deliveries. Set `ELASTICSEARCH_URL` and `ELASTICSEARCH_INDEX`, then run:
+**Status:** The rebuild command creates or resumes a target and validates it. Deployment activation and rollback remain separate operator procedures.
 
-```text
-uv run python -m crawler_content.search.rebuild --target-index crawler-pages-v2 --batch-size 100 --sample-page-id <uuid> --sample-word <word> --sample-phrase "<phrase>"
-```
+PostgreSQL `content_db` is authoritative. Rebuilding the Elasticsearch projection requires a maintenance window: Content ingestion and internal search/page-detail endpoints are unavailable while all Content replicas are stopped. Duration depends on the number of indexed pages and indexing throughput. RabbitMQ keeps already published, unacknowledged Content deliveries for redelivery; Frontier's committed outbox retains events that have not yet been published. Keep PostgreSQL, Elasticsearch and RabbitMQ running and healthy during the window.
 
-The command streams indexed pages and keyword relationships, preserving page IDs and PostgreSQL projection versions. It creates or resumes a dedicated target, checks document count and a representative document and search queries, and does not publish events or change Content state. For an empty database omit the sample options. On failure it returns nonzero; repeat only while the same write freeze remains in place. Activation and rollback are separate operator procedures.
+For a projection-version migration, add `--migration` to the rebuild command. Each invocation must create a new concrete index; an existing or partially populated target cannot be resumed. After any interruption or uncertain creation result, choose another unused target. Without this flag the existing dedicated-target resume behavior remains available, subject to the same write freeze.
+
+1. Record the current `ELASTICSEARCH_INDEX` and deployment configuration. Choose an explicit concrete target distinct from the active index and retain the old index and configuration.
+2. Stop admission to every Content replica, drain in-flight processing and stop all consumers and outbox publishers. Freeze other writes to Content PostgreSQL tables and affected Elasticsearch indices. Do not purge RabbitMQ queues; unfinished deliveries must remain available for redelivery.
+3. Run the rebuild command with an explicit target and bounded batch size. The command reads committed `indexed` pages and ordered keyword relationships from `content_db`, and writes deterministic page IDs with their PostgreSQL `projection_version` using strict external versioning. It does not read raw objects, change page/ledger/outbox state, or publish events. A version conflict is accepted only when the target ID, version and full document match.
+
+   For **migration**, add `--migration`: every invocation must atomically create a new concrete index. Existing indices, aliases, data streams and the active target are rejected. After an interrupted or ambiguous invocation, start again with a different unused target. Bounded retries inside the same invocation use its newly created index.
+
+   Without `--migration`, the **dedicated-target resume** mode can reuse a compatible target previously marked by the rebuild command, provided the freeze has remained in force. It must not target the active index.
+
+   Set `ELASTICSEARCH_URL` and the same `ELASTICSEARCH_INDEX` used by the deployment. For a nonempty database select an indexed page, a word, and a phrase that should match it through the normal search fields; pass these as the sample. If the entire corpus has no indexed terms, select any indexed page and provide nonempty word and phrase probes; validation verifies that both return zero hits across the index. A mixed corpus requires a searchable sample. Choose non-sensitive search terms because command-line arguments can be visible to local users:
+
+   ```text
+   uv run python -m crawler_content.search.rebuild --target-index crawler-pages-v2 --batch-size 100 --sample-page-id <page-uuid> --sample-word <word> --sample-phrase "<phrase>"
+   ```
+
+4. The command checks pipeline settings and bulk receipts, refreshes the target, compares its count with indexed PostgreSQL pages, checks every indexed page ID and projection version, verifies the full sample document, and runs both sample searches. For an empty database omit the three sample options. It exits nonzero on any failure. All PostgreSQL and target index writers must remain stopped throughout the rebuild, retries and validation; the command does not enforce this. Keep affected legacy indices frozen as well. If writes resume before a retry, choose a fresh target and begin another maintenance window. Count, ID and version checks do not compare every document's full content.
+5. Keep the freeze in place through cutover. Activation and rollback remain separate operator procedures.
+
+This procedure does not automatically delete indices, purge queues, or change page processing state. Deployment wiring remains to be implemented and verified in S9 before this procedure is used.

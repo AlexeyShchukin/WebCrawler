@@ -20,6 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from crawler_content.migration_settings import database_url_from_environment
 from crawler_content.models import Keyword, Page, PageKeyword
+from crawler_content.search.client import (
+    InvalidIndexResponseError,
+    SearchClient,
+    validate_index_receipt,
+)
 from crawler_content.search.document import SearchDocument, build_search_document
 from crawler_content.search.mapping import search_index_mapping
 
@@ -70,6 +75,10 @@ async def publish_batch(client: AsyncElasticsearch, target: str, actions: Sequen
                     raise RebuildError("Invalid bulk item response")
                 status = result["status"]
                 if 200 <= status < 300 and not result.get("error"):
+                    try:
+                        validate_index_receipt(result, target, action["id"], action["projection_version"])
+                    except InvalidIndexResponseError as error:
+                        raise RebuildError("Invalid bulk item response") from error
                     continue
                 if status == 409:
                     info = result.get("error")
@@ -101,8 +110,8 @@ async def publish_batch(client: AsyncElasticsearch, target: str, actions: Sequen
     raise RebuildError("Bulk retries exhausted")
 
 
-async def prepare_target(client: AsyncElasticsearch, target: str, active: str) -> None:
-    """Create or resume a dedicated target."""
+async def prepare_target(client: AsyncElasticsearch, target: str, active: str, *, create_only: bool = False) -> None:
+    """Create a fresh migration index or resume a dedicated ordinary target."""
     validate_target(target, active)
     for name in (active, target):
         resolved = await client.indices.resolve_index(name=name, allow_no_indices=True,
@@ -119,11 +128,12 @@ async def prepare_target(client: AsyncElasticsearch, target: str, active: str) -
         response = await client.indices.create(index=target, mappings=mapping)
     except ApiError as error:
         info = error.body.get("error") if isinstance(error.body, Mapping) else None
-        if not (error.status_code == 400 and isinstance(info, Mapping)
+        if create_only or not (error.status_code == 400 and isinstance(info, Mapping)
                 and info.get("type") == "resource_already_exists_exception"):
             raise RebuildError("Unable to create rebuild index") from error
     else:
-        if response.get("acknowledged") is not True:
+        if (response.get("acknowledged") is not True
+                or (create_only and response.get("index") != target)):
             raise RebuildError("Rebuild index creation was not acknowledged")
     response = await client.indices.get_mapping(index=target)
     actual = response.get(target, {}).get("mappings", {})
@@ -134,10 +144,11 @@ async def prepare_target(client: AsyncElasticsearch, target: str, active: str) -
 
 
 async def rebuild(sessions: SessionFactory, client: AsyncElasticsearch, target: str,
-                  active: str, batch_size: int = 100) -> int:
+                  active: str, batch_size: int = 100, *, create_only: bool = False) -> int:
     if not 1 <= batch_size <= 100:
         raise ValueError("Batch size must be between 1 and 100")
-    await prepare_target(client, target, active)
+    await prepare_target(client, target, active, create_only=create_only)
+    await SearchClient(client, target).validate_pipelines()
     cursor = None
     count = 0
     while True:
@@ -166,12 +177,83 @@ async def rebuild(sessions: SessionFactory, client: AsyncElasticsearch, target: 
         cursor = pages[-1].id
 
 
+def _require_successful_shards(response: Mapping[str, Any], *, refresh: bool = False) -> None:
+    shards = response.get("_shards")
+    if (not isinstance(shards, Mapping) or type(shards.get("total")) is not int
+            or type(shards.get("successful")) is not int or shards.get("failed") != 0
+            or shards["successful"] < 1 or shards["successful"] > shards["total"]
+            or (not refresh and shards["successful"] != shards["total"])):
+        raise RebuildError("Elasticsearch shard validation failed")
+
+
+async def _validate_identities(sessions: SessionFactory, client: AsyncElasticsearch,
+                               target: str, total: int) -> None:
+    """Match every indexed PostgreSQL page against the target ID and version."""
+    cursor = None
+    checked = 0
+    while True:
+        async with sessions() as session:
+            query = (select(Page.id, Page.projection_version).where(Page.processing_state == "indexed")
+                     .order_by(Page.id).limit(100))
+            if cursor is not None:
+                query = query.where(Page.id > cursor)
+            pages = (await session.execute(query)).all()
+        if not pages:
+            break
+        response = await client.mget(index=target, ids=[str(page.id) for page in pages], source=False)
+        documents = response.get("docs")
+        if not isinstance(documents, list) or len(documents) != len(pages):
+            raise RebuildError("Search document identity validation failed")
+        for page, document in zip(pages, documents, strict=True):
+            if (not isinstance(document, Mapping) or document.get("error")
+                    or document.get("found") is not True or document.get("_index") != target
+                    or document.get("_id") != str(page.id) or type(document.get("_version")) is not int
+                    or document.get("_version") != page.projection_version):
+                raise RebuildError("Search document identity or version does not match PostgreSQL")
+        checked += len(pages)
+        cursor = pages[-1].id
+    if checked != total:
+        raise RebuildError("PostgreSQL page count changed during identity validation")
+
+
+async def _corpus_has_terms(sessions: SessionFactory, client: AsyncElasticsearch, target: str) -> bool:
+    """Check authoritative indexed values using the index's field analyzers."""
+    cursor = None
+    while True:
+        async with sessions() as session:
+            query = (select(Page.id, Page.title, Page.text).where(Page.processing_state == "indexed")
+                     .order_by(Page.id).limit(100))
+            if cursor is not None:
+                query = query.where(Page.id > cursor)
+            pages = (await session.execute(query)).all()
+            if not pages:
+                return False
+            keyword = await session.scalar(select(PageKeyword.page_id).where(
+                PageKeyword.page_id.in_([page.id for page in pages])).limit(1))
+        if keyword is not None:
+            return True
+        for page in pages:
+            for field in ("title", "text"):
+                value = getattr(page, field)
+                if not value:
+                    continue
+                response = await client.indices.analyze(index=target, field=field, text=value)
+                tokens = response.get("tokens")
+                if not isinstance(tokens, list):
+                    raise RebuildError("Search analyzer response is invalid")
+                if tokens:
+                    return True
+        cursor = pages[-1].id
+
+
 async def validate_rebuild(sessions: SessionFactory, client: AsyncElasticsearch, target: str,
                            sample_page_id: UUID | None = None,
                            word: str | None = None, phrase: str | None = None) -> int:
-    """Verify count, a representative document and word/phrase search results."""
-    await client.indices.refresh(index=target)
+    """Verify counts, a representative document and word/phrase search results."""
+    refresh = await client.indices.refresh(index=target)
+    _require_successful_shards(refresh, refresh=True)
     result = await client.count(index=target)
+    _require_successful_shards(result)
     async with sessions() as session:
         total = await session.scalar(select(func.count()).select_from(Page).where(Page.processing_state == "indexed"))
         if result.get("count") != total:
@@ -190,23 +272,50 @@ async def validate_rebuild(sessions: SessionFactory, client: AsyncElasticsearch,
         )).scalars().all()
         expected = build_search_document(page.id, page.crawl_id, page.url, page.title, page.text, terms)
         version = page.projection_version
+    await _validate_identities(sessions, client, target, total)
     document = await client.get(index=target, id=str(sample_page_id))
-    if document.get("_version") != version or document.get("_source") != expected:
+    if (document.get("_index") != target or document.get("_id") != str(sample_page_id)
+            or type(document.get("_version")) is not int or document.get("_version") != version
+            or document.get("_source") != expected):
         raise RebuildError("Representative search document does not match PostgreSQL")
+    sample_matches = []
     for query, query_type in ((word, "best_fields"), (phrase, "phrase")):
         response = await client.search(
-            index=target, size=1, track_total_hits=True,
+            index=target, size=1, track_total_hits=True, allow_partial_search_results=False,
             query={"bool": {"filter": [{"ids": {"values": [str(sample_page_id)]}}],
                             "must": [{"multi_match": {"query": query, "type": query_type,
                                                        "fields": ["title^3", "text", "keywords"]}}]}},
         )
-        if response.get("hits", {}).get("total", {}).get("value") != 1:
-            raise RebuildError("Representative search query did not match")
+        _require_successful_shards(response)
+        if response.get("timed_out") is not False:
+            raise RebuildError("Representative search did not complete")
+        hits = response.get("hits")
+        hits = hits.get("total") if isinstance(hits, Mapping) else None
+        if not isinstance(hits, Mapping) or type(hits.get("value")) is not int or hits.get("relation") != "eq":
+            raise RebuildError("Representative search response is invalid")
+        sample_matches.append(hits["value"] == 1)
+    if all(sample_matches):
+        return total
+    if await _corpus_has_terms(sessions, client, target):
+        raise RebuildError("Representative search query did not match")
+    for query, query_type in ((word, "best_fields"), (phrase, "phrase")):
+        response = await client.search(
+            index=target, size=1, track_total_hits=True, allow_partial_search_results=False,
+            query={"multi_match": {"query": query, "type": query_type, "fields": ["title^3", "text", "keywords"]}},
+        )
+        _require_successful_shards(response)
+        if response.get("timed_out") is not False:
+            raise RebuildError("Representative search did not complete")
+        hits = response.get("hits")
+        hits = hits.get("total") if isinstance(hits, Mapping) else None
+        if (not isinstance(hits, Mapping) or type(hits.get("value")) is not int
+                or hits.get("value") != 0 or hits.get("relation") != "eq"):
+            raise RebuildError("Termless corpus search returned unexpected results")
     return total
 
 
 async def _run(target: str, batch_size: int, sample_page_id: UUID | None,
-               word: str | None, phrase: str | None) -> int:
+               word: str | None, phrase: str | None, *, create_only: bool = False) -> int:
     endpoint = os.environ.get("ELASTICSEARCH_URL")
     if not endpoint:
         raise RebuildError("ELASTICSEARCH_URL is required")
@@ -219,7 +328,7 @@ async def _run(target: str, batch_size: int, sample_page_id: UUID | None,
     client = AsyncElasticsearch(endpoint, request_timeout=10, max_retries=0, retry_on_timeout=False)
     try:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        rebuilt = await rebuild(sessions, client, target, active, batch_size)
+        rebuilt = await rebuild(sessions, client, target, active, batch_size, create_only=create_only)
         verified = await validate_rebuild(sessions, client, target, sample_page_id, word, phrase)
         if rebuilt != verified:
             raise RebuildError("Rebuild count changed during validation")
@@ -236,10 +345,11 @@ def main() -> int:
     parser.add_argument("--sample-page-id", type=UUID)
     parser.add_argument("--sample-word")
     parser.add_argument("--sample-phrase")
+    parser.add_argument("--migration", action="store_true", help="Require a new index for this invocation")
     args = parser.parse_args()
     try:
         result = asyncio.run(_run(args.target_index, args.batch_size, args.sample_page_id, args.sample_word,
-                                  args.sample_phrase))
+                                  args.sample_phrase, create_only=args.migration))
     except (RebuildError, SQLAlchemyError, TransportError, ApiError, OSError, ValueError) as error:
         print(f"Rebuild failed ({type(error).__name__}); verify configuration and backend availability.",
               file=sys.stderr)

@@ -17,6 +17,38 @@ def action():
 
 
 
+@pytest.mark.asyncio
+async def test_rebuild_uses_projection_version_and_shared_online_document(monkeypatch):
+    from types import SimpleNamespace
+
+    from crawler_content.search.projection import SearchProjection
+    from crawler_content.search.rebuild import rebuild
+    page = SimpleNamespace(page_id=uuid4(), crawl_id=uuid4(), url="https://example.test/",
+                           title="title", text="body", fetch_attempt=1, projection_version=7,
+                           state="indexing_pending", keywords=[SimpleNamespace(term="term")])
+    row = SimpleNamespace(id=page.page_id, crawl_id=page.crawl_id, url=page.url, title=page.title,
+                          text=page.text, fetch_attempt=page.fetch_attempt,
+                          projection_version=page.projection_version)
+    session = AsyncMock()
+    session.execute.side_effect = [
+        MagicMock(all=MagicMock(return_value=[row])),
+        MagicMock(all=MagicMock(return_value=[(page.page_id, "term")])),
+        MagicMock(all=MagicMock(return_value=[])),
+    ]
+    sessions = MagicMock()
+    sessions.return_value.__aenter__.return_value = session
+    search = MagicMock(index_document=AsyncMock())
+    persistence = MagicMock(load_page=AsyncMock(return_value=page))
+    await SearchProjection(persistence, search).upsert(page)
+    publish = AsyncMock(return_value=1)
+    monkeypatch.setattr("crawler_content.search.rebuild.prepare_target", AsyncMock())
+    monkeypatch.setattr("crawler_content.search.rebuild.SearchClient.validate_pipelines", AsyncMock())
+    monkeypatch.setattr("crawler_content.search.rebuild.publish_batch", publish)
+
+    assert await rebuild(sessions, AsyncMock(), "target", "active") == 1
+    action_sent = publish.await_args.args[2][0]
+    assert action_sent["projection_version"] == 7 > page.fetch_attempt
+    assert action_sent["document"] == search.index_document.await_args.args[2]
 
 
 @pytest.mark.parametrize("target,active", [("live", "live"), ("_all", "live"), ("bad*", "live"), ("", "live")])
@@ -25,8 +57,35 @@ def test_unsafe_target_rejected(target, active):
         validate_target(target, active)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    {"acknowledged": False, "index": "target"}, {"acknowledged": True},
+    {"acknowledged": True, "index": "other"}, {"acknowledged": 1, "index": "target"},
+])
+async def test_migration_create_fails_closed_on_ambiguous_result(response):
+    from crawler_content.search.rebuild import prepare_target
+
+    client = AsyncMock()
+    client.indices.resolve_index.return_value = {"indices": [], "aliases": [], "data_streams": []}
+    client.indices.create.return_value = response
+    with pytest.raises(RebuildError):
+        await prepare_target(client, "target", "active", create_only=True)
+    client.indices.get_mapping.assert_not_awaited()
 
 
+def test_migration_flag_is_passed_to_runner(monkeypatch, capsys):
+    import sys
+
+    from crawler_content.search import rebuild as module
+
+    runner = AsyncMock(return_value=0)
+    monkeypatch.setattr(module, "_run", runner)
+    monkeypatch.setattr(sys, "argv", ["rebuild", "--target-index", "target", "--migration"])
+    assert module.main() == 0
+    assert runner.await_args.kwargs == {"create_only": True}
+    output = capsys.readouterr().out
+    assert "0 pages" in output
+    assert "freeze" in output
 
 
 @pytest.mark.asyncio
@@ -49,8 +108,44 @@ async def test_bulk_retries_only_transient_items(monkeypatch):
     assert second_request[0]["index"]["version_type"] == "external"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [
+    ("_index", None), ("_index", "wrong"), ("_id", None), ("_id", "wrong"),
+    ("_version", None), ("_version", 2), ("_version", True), ("_version", "1"),
+    ("result", None), ("result", "noop"),
+])
+async def test_bulk_success_rejects_bad_receipt(field, value):
+    item = action()
+    receipt = {"_index": "target", "_id": item["id"], "_version": 1,
+               "result": "created", "status": 201}
+    if value is None:
+        del receipt[field]
+    else:
+        receipt[field] = value
+    transport = AsyncMock()
+    transport.bulk.return_value = {"items": [{"index": receipt}]}
+    with pytest.raises(RebuildError):
+        await publish_batch(transport, "target", [item])
+    assert transport.bulk.await_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [("_index", None), ("_index", "other"),
+                                        ("_version", True), ("_version", "1")])
+async def test_conflict_requires_verified_concrete_index_and_integer_version(field, value):
+    item = action()
+    transport = AsyncMock()
+    transport.bulk.return_value = {"items": [{"index": {"_id": item["id"], "status": 409,
+                         "error": {"type": "version_conflict_engine_exception"}}}]}
+    doc = {"_index": "target", "_id": item["id"], "_version": 1,
+           "_source": item["document"], "found": True}
+    if value is None:
+        del doc[field]
+    else:
+        doc[field] = value
+    transport.mget.return_value = {"docs": [doc]}
+    with pytest.raises(RebuildError):
+        await publish_batch(transport, "target", [item])
 
 
 @pytest.mark.asyncio
@@ -132,6 +227,15 @@ async def test_validation_requires_sample_for_nonempty_index():
 
 
 
+@pytest.mark.asyncio
+async def test_validation_rejects_failed_refresh_shards():
+    from crawler_content.search.rebuild import validate_rebuild
+
+    client = AsyncMock()
+    client.indices.refresh.return_value = {"_shards": {"failed": 1}}
+    with pytest.raises(RebuildError, match="shard"):
+        await validate_rebuild(MagicMock(), client, "target")
+    client.count.assert_not_awaited()
 
 
 def test_command_failure_returns_nonzero_without_backend_details(monkeypatch, capsys):
@@ -146,6 +250,22 @@ def test_command_failure_returns_nonzero_without_backend_details(monkeypatch, ca
     assert "private document" not in captured.err
     assert captured.out == ""
 
+@pytest.mark.asyncio
+async def test_identity_validation_rejects_partial_mget_error():
+    from types import SimpleNamespace
+
+    from crawler_content.search.rebuild import _validate_identities
+
+    page = SimpleNamespace(id=uuid4(), projection_version=1)
+    session = AsyncMock()
+    session.execute.return_value = MagicMock()
+    session.execute.return_value.all.return_value = [page]
+    sessions = MagicMock()
+    sessions.return_value.__aenter__.return_value = session
+    client = AsyncMock()
+    client.mget.return_value = {"docs": [{"_id": str(page.id), "error": {"type": "unavailable"}}]}
+    with pytest.raises(RebuildError, match="identity"):
+        await _validate_identities(sessions, client, "target", 1)
 
 @pytest.mark.asyncio
 async def test_same_version_conflict_accepts_only_identical_document():
@@ -199,3 +319,10 @@ async def test_conflict_with_incomplete_mget_response_fails_safely():
         await publish_batch(transport, "target", [item])
 
 
+def test_readme_requires_writers_stopped_during_retries_and_validation():
+    from pathlib import Path
+
+    readme = Path("README.md").read_text(encoding="utf-8")
+    assert "All PostgreSQL and target index writers must remain stopped throughout the rebuild, retries and validation" in readme
+    assert "the command does not enforce this" in readme
+    assert "If writes resume before a retry, choose a fresh target" in readme
