@@ -3,6 +3,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -24,6 +25,10 @@ class Page(Base):
     __table_args__ = (
         UniqueConstraint("url_id", name="uq_pages_url_id"),
         CheckConstraint("fetch_attempt >= 1", name="ck_pages_attempt_positive"),
+        CheckConstraint(
+            "projection_version >= fetch_attempt AND projection_version > 0",
+            name="ck_pages_projection_version",
+        ),
         CheckConstraint("http_status BETWEEN 100 AND 599", name="ck_pages_http_status"),
         CheckConstraint(
             "processing_state IN ('indexing_pending', 'indexed', 'failed')",
@@ -51,6 +56,7 @@ class Page(Base):
     url_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     crawl_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     fetch_attempt: Mapped[int] = mapped_column(Integer, nullable=False)
+    projection_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
     source_event_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     http_status: Mapped[int] = mapped_column(Integer, nullable=False)

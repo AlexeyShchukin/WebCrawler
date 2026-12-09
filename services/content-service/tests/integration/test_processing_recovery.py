@@ -95,7 +95,7 @@ async def test_recovery_at_each_boundary(sessions, isolated_search_index, storag
             assert page.processing_state == 'indexed'
             assert sorted(x.routing_key for x in outputs) == ['links.extracted', 'page.processed']
             document = await client.get(index=index, id=str(page.id))
-            assert document['_version'] == item.fetch_attempt
+            assert document['_version'] == page.projection_version
             assert document['_source']['text'] == 'Recovery text'
 
 

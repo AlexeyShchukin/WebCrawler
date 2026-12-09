@@ -39,11 +39,19 @@ class ExtractedPage:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectionToken:
+    page_id: UUID
+    fetch_attempt: int
+    projection_version: int
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedPage:
     page_id: UUID
     crawl_id: UUID
     url_id: UUID
     fetch_attempt: int
+    projection_version: int
     source_event_id: UUID
     url: str
     http_status: int

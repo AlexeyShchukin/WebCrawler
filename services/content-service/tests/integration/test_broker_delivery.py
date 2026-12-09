@@ -1,7 +1,9 @@
 ﻿"""Confirmed Content DLQ handoff against an explicitly configured test broker."""
+import asyncio
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import aio_pika
@@ -10,10 +12,32 @@ import pytest_asyncio
 
 from crawler_content.messaging.consumer import CONSUMER_NAME, consumer_callback
 
-from . import test_persistence
+from . import test_persistence, test_search_client
 
 sessions = test_persistence.sessions
+isolated_search_index = test_search_client.isolated_search_index
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+async def restart_disposable_broker(endpoint):
+    container = os.environ["CONTENT_TEST_BROKER_CONTAINER"]
+    assert container == "content-pv1-rabbit-test"
+    parsed = urlparse(endpoint)
+    assert parsed.hostname == "127.0.0.1" and parsed.port == 15673
+    restart = await asyncio.create_subprocess_exec(
+        "docker", "restart", container, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(restart.communicate(), 40)
+    assert restart.returncode == 0, (stdout, stderr)
+
+    async def reconnect():
+        while True:
+            try:
+                return await asyncio.wait_for(aio_pika.connect_robust(endpoint, fail_fast=True), 3)
+            except (OSError, ConnectionError, TimeoutError):
+                await asyncio.sleep(0.2)
+
+    return await asyncio.wait_for(reconnect(), 40)
 
 
 @pytest_asyncio.fixture
@@ -113,6 +137,8 @@ async def defined_content_topology(broker_channel):
     for item in definitions["bindings"]:
         if item["source"] in exchanges and item["destination"] in queues:
             await queues[item["destination"]].bind(exchanges[item["source"]], routing_key=item["routing_key"])
+    for queue in queues.values():
+        await queue.purge()
     return exchanges, queues
 
 
@@ -177,6 +203,227 @@ async def test_exhausted_delivery_reaches_defined_dlq(defined_content_topology):
         assert processor.process.await_count == 3
         await received.ack()
 
+
+async def test_superseded_delivery_exhaustion_and_confirmed_replay(
+    defined_content_topology, sessions, isolated_search_index, broker_channel,
+):
+    import asyncio
+
+    from sqlalchemy import func, select
+
+    from crawler_content.application.persistence import ContentPersistence
+    from crawler_content.application.processing import ContentProcessor
+    from crawler_content.messaging.replay import replay_delivery
+    from crawler_content.models import OutboxEvent, Page, ProcessedEvent
+    from crawler_content.search.client import SearchClient
+    from crawler_content.search.projection import SearchProjection
+
+    from .test_persistence import page_event
+    from .test_processing_recovery import extract
+
+    exchanges, queues = defined_content_topology
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    persistence = ContentPersistence(sessions)
+    event = page_event()
+    body = event.model_dump_json().encode()
+    message_id = str(uuid4())
+    storage = SimpleNamespace(read=AsyncMock(return_value=b"<title>Retry page</title><p>body text</p>"))
+    processor = ContentProcessor(persistence, storage, SearchProjection(persistence, search), extract, 50)
+    original_index = search.index_document
+    writes, release = asyncio.Queue(), asyncio.Queue()
+
+    async def pause_after_write(page_id, version, document):
+        await original_index(page_id, version, document)
+        await writes.put((page_id, version))
+        await asyncio.wait_for(release.get(), 10)
+
+    search.index_document = pause_after_write
+    await exchanges["crawler.topic"].publish(
+        aio_pika.Message(body, message_id=message_id, delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
+        "page.fetched",
+    )
+    delivery = await queues["page.fetched.content.queue"].get(timeout=5)
+    task = asyncio.create_task(consumer_callback(processor, exchanges["crawler.dlx"], concurrency=1,
+                                                  requeue_delay=0)(delivery))
+    versions = []
+    try:
+        for attempt in range(3):
+            page_id, version = await asyncio.wait_for(writes.get(), 10)
+            versions.append(version)
+            async with persistence.maintenance([page_id]) as session:
+                page = await session.get(Page, page_id)
+                page.title = f"revision {attempt}"
+            await release.put(None)
+        await asyncio.wait_for(task, 10)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert versions == sorted(set(versions)) and len(versions) == 3
+    pending = await persistence.load(event)
+    assert pending.state == "indexing_pending" and pending.projection_version > versions[-1]
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(ProcessedEvent).where(
+            ProcessedEvent.event_id == event.event_id)) == 1
+        assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.payload["url_id"].astext == str(event.url_id))) == 0
+    dead = queues["page.fetched.content.dlq"]
+    source = await dead.get(timeout=5)
+    assert source.body == body and source.message_id == message_id
+    assert source.delivery_mode == aio_pika.DeliveryMode.PERSISTENT
+
+    async def unroutable(outbound, **kwargs):
+        kwargs["routing_key"] = "missing-test-" + uuid4().hex
+        return await broker_channel.default_exchange.publish(outbound, **kwargs)
+
+    with pytest.raises(aio_pika.exceptions.DeliveryError):
+        await replay_delivery(source, SimpleNamespace(publish=unroutable))
+    await source.nack(requeue=True)
+    source = await dead.get(timeout=5)
+    assert source.redelivered and source.body == body
+
+    async def lost_confirm(outbound, **kwargs):
+        await broker_channel.default_exchange.publish(outbound, **kwargs)
+        raise TimeoutError("simulated lost publisher confirmation")
+
+    with pytest.raises(TimeoutError):
+        await replay_delivery(source, SimpleNamespace(publish=lost_confirm))
+    await source.nack(requeue=True)
+    source = await dead.get(timeout=5)
+    assert source.redelivered and source.message_id == message_id
+    await replay_delivery(source, broker_channel.default_exchange)
+    assert await dead.get(fail=False, timeout=5) is None
+    search.index_document = original_index
+    input_queue, dead_exchange = queues["page.fetched.content.queue"], exchanges["crawler.dlx"]
+    restarted_connection = None
+    try:
+        if os.environ.get("CONTENT_TEST_BROKER_CONTAINER"):
+            restarted_connection = await restart_disposable_broker(os.environ["CONTENT_TEST_RABBITMQ_URL"])
+            channel = await restarted_connection.channel(publisher_confirms=True, on_return_raises=True)
+            input_queue = await channel.get_queue("page.fetched.content.queue", ensure=True)
+            dead_exchange = await channel.get_exchange("crawler.dlx", ensure=True)
+        for _ in range(2):
+            replayed = await input_queue.get(timeout=5)
+            assert (replayed.body, replayed.message_id, replayed.delivery_mode) == (
+                body, message_id, aio_pika.DeliveryMode.PERSISTENT,
+            )
+            assert type(event).from_message_json(replayed.body).event_id == event.event_id
+            await consumer_callback(processor, dead_exchange, concurrency=1, requeue_delay=0)(replayed)
+    finally:
+        if restarted_connection is not None:
+            await restarted_connection.close()
+    assert storage.read.await_count == 1
+    latest = await persistence.load(event)
+    assert latest.state == "indexed" and latest.projection_version == pending.projection_version
+    result = await client.get(index=index, id=str(latest.page_id))
+    assert result["_version"] == latest.projection_version
+    async with sessions() as session:
+        routes = (await session.scalars(select(OutboxEvent.routing_key).where(
+            OutboxEvent.payload["url_id"].astext == str(event.url_id)))).all()
+        assert sorted(routes) == ["links.extracted", "page.processed"]
+
+
+async def test_exhausted_real_page_requeues_when_dlq_confirm_is_lost(
+    defined_content_topology, sessions, isolated_search_index,
+):
+    from sqlalchemy import func, select
+
+    from crawler_content.application.persistence import ContentPersistence
+    from crawler_content.application.processing import ContentProcessor
+    from crawler_content.domain.types import KeywordScore
+    from crawler_content.models import OutboxEvent, Page
+    from crawler_content.search.client import SearchClient
+    from crawler_content.search.projection import SearchProjection
+
+    from .test_persistence import extracted, page_event
+
+    exchanges, queues = defined_content_topology
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    persistence = ContentPersistence(sessions)
+    event = page_event()
+    await persistence.prepare(event, extracted(), (KeywordScore("dlqretry", 1.0),))
+    original_index = search.index_document
+    versions = []
+
+    async def supersede(page_id, version, document):
+        await original_index(page_id, version, document)
+        versions.append(version)
+        async with persistence.maintenance([page_id]) as session:
+            row = await session.get(Page, page_id)
+            row.title = f"changed {len(versions)}"
+
+    search.index_document = supersede
+    processor = ContentProcessor(persistence, AsyncMock(), SearchProjection(persistence, search), AsyncMock(), 50)
+    body = event.model_dump_json().encode()
+    await exchanges["crawler.topic"].publish(aio_pika.Message(body), "page.fetched")
+    input_queue = queues["page.fetched.content.queue"]
+    delivery = await input_queue.get(timeout=5)
+    dead_exchange = SimpleNamespace(publish=AsyncMock(side_effect=TimeoutError("lost confirm")))
+    await consumer_callback(processor, dead_exchange, concurrency=1, requeue_delay=0)(delivery)
+    redelivery = await input_queue.get(timeout=5)
+    assert redelivery.redelivered and redelivery.body == body
+    await redelivery.ack()
+    assert len(versions) == 3 and versions == sorted(set(versions))
+    pending = await persistence.load(event)
+    assert pending.state == "indexing_pending" and pending.projection_version > versions[-1]
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.payload["url_id"].astext == str(event.url_id))) == 0
+
+
+async def test_confirmed_replay_survives_isolated_broker_restart(defined_content_topology, broker_channel):
+    import asyncio
+    from urllib.parse import urlparse
+
+    from crawler_content.messaging.replay import replay_one
+
+    from .test_persistence import page_event
+
+    container = os.environ.get("CONTENT_TEST_BROKER_CONTAINER")
+    endpoint = os.environ["CONTENT_TEST_RABBITMQ_URL"]
+    if container is None:
+        pytest.skip("Broker restart requires an explicitly named disposable container")
+    assert container == "content-pv1-rabbit-test"
+    parsed = urlparse(endpoint)
+    assert parsed.hostname == "127.0.0.1" and parsed.port == 15673
+    event = page_event()
+    body, message_id = event.model_dump_json().encode(), str(uuid4())
+    await broker_channel.default_exchange.publish(
+        aio_pika.Message(body, message_id=message_id, delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
+        routing_key="page.fetched.content.dlq", mandatory=True,
+    )
+    assert await replay_one(endpoint)
+    restart = await asyncio.create_subprocess_exec(
+        "docker", "restart", container, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await asyncio.wait_for(restart.communicate(), 40)
+    assert restart.returncode == 0, (stdout, stderr)
+
+    async def reconnect():
+        while True:
+            try:
+                return await asyncio.wait_for(aio_pika.connect_robust(endpoint, fail_fast=True), 3)
+            except (OSError, ConnectionError, TimeoutError):
+                await asyncio.sleep(0.2)
+
+    connection = await asyncio.wait_for(reconnect(), 40)
+    try:
+        channel = await connection.channel()
+        queue = await channel.get_queue("page.fetched.content.queue", ensure=True)
+        delivery = await queue.get(timeout=5)
+        assert (delivery.body, delivery.message_id, delivery.delivery_mode) == (
+            body, message_id, aio_pika.DeliveryMode.PERSISTENT,
+        )
+        assert type(event).from_message_json(delivery.body).event_id == event.event_id
+        await delivery.ack()
+    finally:
+        await connection.close()
+
+
 async def test_duplicate_input_delivery_creates_one_output_pair(defined_content_topology, sessions):
     import asyncio
 
@@ -184,6 +431,7 @@ async def test_duplicate_input_delivery_creates_one_output_pair(defined_content_
 
     from crawler_content.application.persistence import ContentPersistence
     from crawler_content.application.processing import ContentProcessor
+    from crawler_content.domain.types import ProjectionToken
     from crawler_content.messaging.subscriptions import open_subscription
     from crawler_content.models import OutboxEvent
 
@@ -192,7 +440,11 @@ async def test_duplicate_input_delivery_creates_one_output_pair(defined_content_
     exchanges, _ = defined_content_topology
     item = page_event()
     storage = SimpleNamespace(read=AsyncMock(return_value=b"html"))
-    processor = ContentProcessor(ContentPersistence(sessions), storage, AsyncMock(),
+    projection = AsyncMock()
+    projection.upsert.side_effect = lambda page: ProjectionToken(
+        page.page_id, page.fetch_attempt, page.projection_version,
+    )
+    processor = ContentProcessor(ContentPersistence(sessions), storage, projection,
                                  AsyncMock(return_value=extracted()), 50)
     original = processor.process
     processor.process = AsyncMock(wraps=original)
@@ -211,6 +463,99 @@ async def test_duplicate_input_delivery_creates_one_output_pair(defined_content_
             pytest.fail("Duplicate deliveries did not converge")
         assert sorted(row.routing_key for row in outputs) == ["links.extracted", "page.processed"]
         assert storage.read.await_count == 1
+
+
+async def test_ac9_replayed_delivery_preserves_corrected_identity_and_effects(
+    defined_content_topology, sessions, isolated_search_index,
+):
+    from sqlalchemy import select, text
+
+    from crawler_content.application.persistence import ContentPersistence
+    from crawler_content.application.processing import ContentProcessor
+    from crawler_content.domain.types import ExtractedPage
+    from crawler_content.models import (
+        Keyword,
+        OutboxEvent,
+        Page,
+        PageKeyword,
+        ProcessedEvent,
+    )
+    from crawler_content.search.client import SearchClient
+    from crawler_content.search.projection import SearchProjection
+
+    from .test_persistence import page_event
+
+    exchanges, queues = defined_content_topology
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    persistence = ContentPersistence(sessions)
+    event = page_event()
+    body, message_id = event.model_dump_json().encode(), str(uuid4())
+    storage = SimpleNamespace(read=AsyncMock(return_value=b"original body"))
+    parsed = ExtractedPage(title="alpha", text="beta", canonical_url=None, links=(),
+                           title_truncated=False, text_truncated=False, links_truncated=False)
+    extractor = AsyncMock(return_value=parsed)
+    processor = ContentProcessor(persistence, storage, SearchProjection(persistence, search), extractor, 50)
+    queue = queues["page.fetched.content.queue"]
+
+    async def deliver():
+        await exchanges["crawler.topic"].publish(
+            aio_pika.Message(body, message_id=message_id, delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
+            routing_key="page.fetched", mandatory=True,
+        )
+        delivery = await queue.get(timeout=5)
+        assert delivery.body == body and delivery.message_id == message_id
+        assert type(event).from_message_json(delivery.body).event_id == event.event_id
+        await consumer_callback(processor, exchanges["crawler.dlx"], concurrency=1, requeue_delay=0)(delivery)
+        assert await queue.get(fail=False, timeout=5) is None
+
+    async def effects():
+        async with sessions() as session:
+            ledger = (await session.execute(select(
+                ProcessedEvent.id, ProcessedEvent.event_id, ProcessedEvent.received_event,
+            ).where(ProcessedEvent.event_id == event.event_id))).all()
+            outbox = (await session.execute(select(
+                OutboxEvent.event_id, OutboxEvent.routing_key, OutboxEvent.payload,
+            ).where(OutboxEvent.payload["url_id"].astext == str(event.url_id)).order_by(
+                OutboxEvent.routing_key))).all()
+            return ledger, outbox
+
+    await deliver()
+    original = await persistence.load(event)
+    assert original.state == "indexed" and len(original.keywords) == 2
+    before = await effects()
+    assert len(before[0]) == 1 and before[0][0].event_id == event.event_id
+    assert [row.routing_key for row in before[1]] == ["links.extracted", "page.processed"]
+
+    async with persistence.maintenance([original.page_id]) as session:
+        page = await session.get(Page, original.page_id)
+        page.title = "Corrected title"
+        keyword_ids = dict((await session.execute(
+            select(Keyword.normalized_term, Keyword.id).join(PageKeyword).where(
+                PageKeyword.page_id == original.page_id)
+        )).all())
+        first, second = (item.term for item in original.keywords)
+        await session.execute(text("""
+            SELECT public.replace_page_keywords(:page, CAST(:ids AS uuid[]), CAST(:scores AS double precision[]))
+        """), {"page": original.page_id, "ids": [keyword_ids[first], keyword_ids[second]], "scores": [0.1, 0.9]})
+
+    corrected = await persistence.load(event)
+    assert corrected.title == "Corrected title"
+    assert [item.term for item in corrected.keywords] == [second, first]
+    assert corrected.projection_version > original.projection_version
+    assert (corrected.page_id, corrected.url_id, corrected.crawl_id, corrected.fetch_attempt,
+            corrected.source_event_id, corrected.url, corrected.http_status, corrected.content_type,
+            corrected.content_ref, corrected.fetched_at) == (
+        original.page_id, original.url_id, original.crawl_id, original.fetch_attempt,
+        original.source_event_id, original.url, original.http_status, original.content_type,
+        original.content_ref, original.fetched_at,
+    )
+    await deliver()
+    assert await persistence.load(event) == corrected
+    assert await effects() == before
+    assert storage.read.await_count == 1 and extractor.await_count == 1
+
 
 async def test_dlq_replay_after_lost_ack_preserves_message_id(broker_channel):
     channel = broker_channel

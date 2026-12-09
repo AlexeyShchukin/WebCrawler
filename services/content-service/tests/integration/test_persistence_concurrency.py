@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from crawler_contracts import FailureCategory
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from crawler_content.application.persistence import (
     ContentPersistence,
@@ -112,6 +112,80 @@ async def test_competing_attempts_recheck_after_waiting_for_page_lock(sessions):
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(ProcessedEvent).where(
             ProcessedEvent.event_id.in_([second.event_id, third.event_id]))) == 2
+
+
+async def test_prepare_locks_parent_before_touching_keyword_link(sessions, monkeypatch):
+    from crawler_content.application import persistence as module
+
+    service = ContentPersistence(sessions)
+    old = page_event()
+    newer = old.model_copy(update={"event_id": uuid4(), "fetch_attempt": 2, "content_ref": "new/key"})
+    source = await service.prepare(old, extracted(), (KeywordScore("ac3original", 0.6),))
+    destination = await service.prepare(page_event(), extracted(), ())
+    async with sessions() as session:
+        keyword_id = await session.scalar(select(Keyword.id).where(Keyword.normalized_term == "ac3original"))
+
+    ready, release, editor_ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    prepare_pid = editor_pid = None
+    original_lookup = module._get_keyword_ids
+
+    async def pause_before_keyword_mutation(session, terms):
+        nonlocal prepare_pid
+        result = await original_lookup(session, terms)
+        prepare_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        ready.set()
+        await asyncio.wait_for(release.wait(), 10)
+        return result
+
+    monkeypatch.setattr(module, "_get_keyword_ids", pause_before_keyword_mutation)
+
+    async def move_old_link():
+        nonlocal editor_pid
+        async with sessions() as session, session.begin():
+            editor_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            editor_ready.set()
+            await session.execute(text("""
+                SELECT public.move_page_keywords(:source, :destination, CAST(:keywords AS uuid[]))
+            """), {"source": source.page_id, "destination": destination.page_id, "keywords": [keyword_id]})
+
+    prepare_task = asyncio.create_task(service.prepare(
+        newer, replace(extracted(), text="new"), (KeywordScore("ac3replacement", 0.8),),
+    ))
+    editor_task = None
+    try:
+        await asyncio.wait_for(ready.wait(), 10)
+        editor_task = asyncio.create_task(move_old_link())
+        await asyncio.wait_for(editor_ready.wait(), 10)
+        async with sessions() as observer:
+            async def wait_for_parent_lock():
+                while not await observer.scalar(text(
+                    "SELECT :prepare = ANY(pg_blocking_pids(:editor))"
+                ), {"prepare": prepare_pid, "editor": editor_pid}):
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(wait_for_parent_lock(), 10)
+            row = (await observer.execute(text("""
+                SELECT page_id, keyword_id FROM page_keywords
+                WHERE page_id=:page AND keyword_id=:keyword FOR UPDATE NOWAIT
+            """), {"page": source.page_id, "keyword": keyword_id})).one()
+            assert row == (source.page_id, keyword_id)
+            await observer.rollback()
+        release.set()
+        prepared = await asyncio.wait_for(prepare_task, 10)
+        with pytest.raises(DBAPIError, match="keyword membership changed"):
+            await asyncio.wait_for(editor_task, 10)
+        assert prepared.projection_version == 5
+        assert prepared.keywords == (KeywordScore("ac3replacement", 0.8),)
+        assert await service.load(newer) == prepared
+        async with sessions() as session:
+            assert await session.scalar(select(func.count()).select_from(PageKeyword).where(
+                PageKeyword.page_id == destination.page_id)) == 0
+    finally:
+        release.set()
+        for task in (prepare_task, editor_task):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(*(task for task in (prepare_task, editor_task) if task is not None),
+                             return_exceptions=True)
 
 
 async def test_concurrent_keyword_upserts_do_not_deadlock(sessions):

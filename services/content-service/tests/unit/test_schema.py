@@ -10,7 +10,7 @@ from crawler_content.models import Base
 
 def test_content_tables_and_local_foreign_keys():
     assert set(Base.metadata.tables) == {
-        "pages", "keywords", "page_keywords", "outbox_events", "processed_events"
+        "pages", "keywords", "page_keywords", "outbox_events", "processed_events", "keyword_maintenance_scopes"
     }
     assert all(fk.column.table.name in Base.metadata.tables for table in Base.metadata.tables.values() for fk in table.foreign_keys)
 
@@ -51,6 +51,15 @@ def test_migration_matches_model_columns(monkeypatch):
         def add_column(self, table, column):
             metadata.tables[table].append_column(column)
 
+        def execute(self, statement):
+            pass
+
+        def alter_column(self, table, column, **kwargs):
+            metadata.tables[table].c[column].nullable = kwargs["nullable"]
+
+        def create_check_constraint(self, name, table, condition):
+            metadata.tables[table].append_constraint(CheckConstraint(condition, name=name))
+
     monkeypatch.setattr(module, "op", Recorder())
     module.upgrade()
     next_path = path.parent / "0002_outbox_retry_schedule.py"
@@ -59,6 +68,12 @@ def test_migration_matches_model_columns(monkeypatch):
     next_spec.loader.exec_module(next_module)
     monkeypatch.setattr(next_module, "op", Recorder())
     next_module.upgrade()
+    projection_path = path.parent / "0003_search_projection_version.py"
+    projection_spec = importlib.util.spec_from_file_location("content_projection_migration", projection_path)
+    projection_module = importlib.util.module_from_spec(projection_spec)
+    projection_spec.loader.exec_module(projection_module)
+    monkeypatch.setattr(projection_module, "op", Recorder())
+    projection_module.upgrade()
     assert set(metadata.tables) == set(Base.metadata.tables)
     dialect = postgresql.dialect()
     for name, actual in metadata.tables.items():

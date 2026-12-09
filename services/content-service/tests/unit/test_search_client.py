@@ -1,4 +1,4 @@
-﻿"""Index setup must not hide errors or damage an existing index."""
+"""Index setup must not hide errors or damage an existing index."""
 
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -9,7 +9,9 @@ from elasticsearch import ApiError
 
 from crawler_content.search.client import (
     IncompatibleMappingError,
+    InvalidIndexResponseError,
     SearchClient,
+    SearchDocumentRejected,
     open_search_client,
 )
 from crawler_content.search.mapping import search_index_mapping
@@ -22,22 +24,125 @@ def api_error(status, error_type):
 
 
 @pytest.mark.asyncio
-async def test_index_document_uses_deterministic_id_and_external_attempt_version():
+async def test_index_document_uses_projection_version_and_validates_response():
     client = MagicMock()
-    client.index = AsyncMock()
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
     page_id = uuid4()
+    client.index = AsyncMock(return_value={"_index": "pages", "_id": str(page_id), "_version": 3,
+                                           "result": "created"})
     document = {"text": "committed"}
     await SearchClient(client, "pages").index_document(page_id, 3, document)
     client.index.assert_awaited_once_with(index="pages", id=str(page_id), document=document,
-                                          version=3, version_type="external_gte")
+                                          version=3, version_type="external")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [
+    ("_index", "wrong"), ("_id", "wrong"), ("_version", 4), ("_version", "3"),
+    ("_version", True), ("result", "noop"), ("result", "deleted"),
+    ("_index", None), ("_id", None), ("_version", None), ("result", None),
+])
+async def test_index_document_rejects_bad_response(field, value):
+    client = MagicMock()
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
+    page_id = uuid4()
+    response = {"_index": "pages", "_id": str(page_id), "_version": 3, "result": "created"}
+    if value is None:
+        del response[field]
+    else:
+        response[field] = value
+    client.index = AsyncMock(return_value=response)
+    with pytest.raises(InvalidIndexResponseError):
+        await SearchClient(client, "pages").index_document(page_id, 3, {"text": "safe"})
+
+
+@pytest.mark.asyncio
+async def test_index_document_accepts_updated_response():
+    client = MagicMock()
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
+    page_id = uuid4()
+    client.index = AsyncMock(return_value={"_index": "pages", "_id": str(page_id), "_version": 3,
+                                           "result": "updated"})
+    await SearchClient(client, "pages").index_document(page_id, 3, {"text": "safe"})
+
+
+@pytest.mark.asyncio
+async def test_only_index_request_document_rejection_is_wrapped(setup):
+    client, search = setup
+    error = api_error(400, "document_parsing_exception")
+    client.indices.get_settings.side_effect = error
+    with pytest.raises(ApiError) as caught:
+        await search.index_document(uuid4(), 3, {"text": "safe"})
+    assert caught.value is error
+    client.index.assert_not_awaited()
+    client.indices.get_settings.side_effect = None
+    client.index.side_effect = error
+    with pytest.raises(SearchDocumentRejected):
+        await search.index_document(uuid4(), 3, {"text": "safe"})
 
 
 @pytest.fixture
 def setup():
     client = MagicMock()
+    async def index_result(**kwargs):
+        return {"_index": kwargs["index"], "_id": kwargs["id"], "_version": kwargs["version"],
+                "result": "created"}
+    client.index = AsyncMock(side_effect=index_result)
     client.indices.create = AsyncMock(return_value={"acknowledged": True})
     client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
     return client, SearchClient(client, "pages")
+
+
+
+
+
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings,defaults", [
+    ({}, {}),
+    ({"index.default_pipeline": "_none", "index.final_pipeline": "_none"}, {}),
+    ({}, {"index.default_pipeline": "_none", "index.final_pipeline": "_none"}),
+    ({"index.default_pipeline": "_none"}, {"index.final_pipeline": "_none"}),
+    ({"index.default_pipeline": "_none"}, {"index.default_pipeline": "overridden"}),
+])
+async def test_pipeline_settings_allow_unset_and_none(setup, settings, defaults):
+    client, search = setup
+    client.indices.get_settings.return_value = {"pages": {"settings": settings, "defaults": defaults}}
+    await search.ensure_index()
+    await search.index_document(uuid4(), 1, {"text": "safe"})
+    client.index.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section,key", [
+    ("settings", "index.default_pipeline"), ("settings", "index.final_pipeline"),
+    ("defaults", "index.default_pipeline"), ("defaults", "index.final_pipeline"),
+])
+async def test_pipeline_settings_block_startup_and_writes(setup, section, key):
+    client, search = setup
+    client.indices.get_settings.return_value = {"pages": {"settings": {}, section: {key: "transform"}}}
+    with pytest.raises(IncompatibleMappingError):
+        await search.ensure_index()
+    with pytest.raises(IncompatibleMappingError):
+        await search.index_document(uuid4(), 1, {"text": "safe"})
+    client.index.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    {}, {"pages": {}}, {"pages": {"settings": None}}, {"pages": {"settings": {}, "defaults": None}},
+    {"pages": {"settings": {"index.final_pipeline": None}}},
+    {"pages": {"settings": {}}, "other": {"settings": {}}},
+])
+async def test_invalid_pipeline_settings_block_writes(setup, response):
+    client, search = setup
+    client.indices.get_settings.return_value = response
+    with pytest.raises(IncompatibleMappingError):
+        await search.index_document(uuid4(), 1, {"text": "safe"})
+    client.index.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -122,12 +227,15 @@ def search_settings(**kwargs):
     )
 
 
+
+
 @pytest.mark.asyncio
 async def test_managed_client_configures_one_transport_and_closes_on_exit(monkeypatch):
     client = MagicMock()
     client.close = AsyncMock()
     client.indices.create = AsyncMock(return_value={"acknowledged": True})
     client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
     constructor = MagicMock(return_value=client)
     monkeypatch.setattr("crawler_content.search.client.AsyncElasticsearch", constructor)
     settings = search_settings(elasticsearch_index="pages", elasticsearch_request_timeout_seconds=3)
@@ -157,9 +265,10 @@ async def test_managed_client_closes_when_body_raises(monkeypatch):
     client.close = AsyncMock()
     client.indices.create = AsyncMock(return_value={"acknowledged": True})
     client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
     monkeypatch.setattr("crawler_content.search.client.AsyncElasticsearch", MagicMock(return_value=client))
     with pytest.raises(RuntimeError, match="shutdown"):
-        async with open_search_client(search_settings()):
+        async with open_search_client(search_settings(elasticsearch_index="pages")):
             raise RuntimeError("shutdown")
     client.close.assert_awaited_once()
 

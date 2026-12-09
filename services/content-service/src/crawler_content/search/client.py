@@ -7,6 +7,11 @@ from uuid import UUID
 
 from elasticsearch import ApiError, AsyncElasticsearch
 
+from crawler_content.failures import (
+    FailureDecision,
+    FailureDisposition,
+    classify_failure,
+)
 from crawler_content.schemas import SearchItem, SearchQuery, SearchResponse
 from crawler_content.search.mapping import search_index_mapping
 from crawler_content.settings import ContentSettings
@@ -18,6 +23,26 @@ class IncompatibleMappingError(RuntimeError):
 
 class InvalidSearchDocumentError(RuntimeError):
     """A search hit is missing fields required by the Content projection."""
+
+
+class InvalidIndexResponseError(RuntimeError):
+    """Elasticsearch did not confirm the requested document and version."""
+
+
+def validate_index_receipt(receipt: object, index: str, page_id: str, version: int) -> None:
+    """Require a successful receipt for the exact submitted projection."""
+    if (not isinstance(receipt, Mapping) or receipt.get("_index") != index
+            or receipt.get("_id") != page_id or type(receipt.get("_version")) is not int
+            or receipt.get("_version") != version or receipt.get("result") not in ("created", "updated")):
+        raise InvalidIndexResponseError("Elasticsearch returned an invalid index receipt")
+
+
+class SearchDocumentRejected(Exception):
+    """A document-specific rejection returned by the index request itself."""
+
+    def __init__(self, decision: FailureDecision) -> None:
+        super().__init__("Search index rejected the document")
+        self.decision = decision
 
 
 class SearchClient:
@@ -36,32 +61,76 @@ class SearchClient:
         phrase = len(query.q) >= 2 and query.q.startswith('"') and query.q.endswith('"')
         search_text = query.q[1:-1].strip() if phrase else query.q
         clauses: dict[str, object] = {
-            "must": {"multi_match": {"query": search_text, "type": "phrase" if phrase else "best_fields",
-                                      "fields": ["title^3", "text", "keywords"]}},
+            "must": {"multi_match": {
+                "query": search_text,
+                "type": "phrase" if phrase else "best_fields",
+                "fields": ["title^3", "text", "keywords"]
+            }},
         }
         if query.crawl_id is not None:
             clauses["filter"] = [{"term": {"crawl_id": str(query.crawl_id)}}]
         result = await self._client.search(
-            index=self._index, query={"bool": clauses}, size=query.limit, from_=query.offset,
-            sort=[{"_score": "desc"}, {"page_id": "asc"}], track_total_hits=True,
+            index=self._index,
+            query={"bool": clauses},
+            size=query.limit,
+            from_=query.offset,
+            sort=[{"_score": "desc"}, {"page_id": "asc"}],
+            track_total_hits=True,
             allow_partial_search_results=False,
             source_includes=["page_id", "crawl_id", "url", "title"],
         )
         hits = result["hits"]
         try:
-            items = [SearchItem(page_id=hit["_source"]["page_id"], crawl_id=hit["_source"]["crawl_id"],
-                                url=hit["_source"]["url"], title=hit["_source"]["title"], score=hit["_score"])
+            items = [SearchItem(
+                page_id=hit["_source"]["page_id"],
+                crawl_id=hit["_source"]["crawl_id"],
+                url=hit["_source"]["url"],
+                title=hit["_source"]["title"],
+                score=hit["_score"]
+            )
                      for hit in hits["hits"]]
         except KeyError as error:
             raise InvalidSearchDocumentError("Search document is missing required fields") from error
-        return SearchResponse(items=items, total=hits["total"]["value"], limit=query.limit, offset=query.offset)
-
-    async def index_document(self, page_id: UUID, fetch_attempt: int, document: dict[str, object]) -> None:
-        """Idempotently write a document fenced by its fetch attempt."""
-        await self._client.index(
-            index=self._index, id=str(page_id), document=document,
-            version=fetch_attempt, version_type="external_gte",
+        return SearchResponse(
+            items=items,
+            total=hits["total"]["value"],
+            limit=query.limit,
+            offset=query.offset
         )
+
+    async def index_document(
+            self,
+            page_id: UUID,
+            projection_version: int,
+            document: dict[str, object]
+    ) -> None:
+        """Write the projection with strict external versioning and verify its receipt."""
+        await self.validate_pipelines()
+        try:
+            response = await self._client.index(
+                index=self._index,
+                id=str(page_id),
+                document=document,
+                version=projection_version,
+                version_type="external",
+            )
+        except ApiError as error:
+            decision = classify_failure(error)
+            if decision.disposition == FailureDisposition.FINAL:
+                raise SearchDocumentRejected(decision) from error
+            raise
+        receipt = getattr(response, "body", response)
+        validate_index_receipt(receipt, self._index, str(page_id), projection_version)
+
+    async def get_document(self, page_id: UUID) -> Mapping[str, object]:
+        """Read the current indexed document for external-version conflict verification."""
+        response = await self._client.get(index=self._index, id=str(page_id), realtime=True)
+        document = getattr(response, "body", response)
+        if (not isinstance(document, Mapping) or document.get("_index") != self._index
+                or document.get("_id") != str(page_id) or type(document.get("_version")) is not int
+                or not isinstance(document.get("_source"), Mapping)):
+            raise InvalidIndexResponseError("Elasticsearch returned an invalid indexed document")
+        return document
 
     async def ensure_index(self) -> None:
         """Create the index or validate the index created by another worker."""
@@ -80,11 +149,34 @@ class SearchClient:
             if not response.get("acknowledged"):
                 raise ConnectionError("Elasticsearch did not acknowledge index creation")
         await self.validate_mapping()
+        await self.validate_pipelines()
+
+    async def validate_pipelines(self) -> None:
+        """Reject ingest pipelines that can change the stored projection."""
+        response = await self._client.indices.get_settings(
+            index=self._index,
+            flat_settings=True,
+            include_defaults=True,
+        )
+        response = getattr(response, "body", response)
+        if not isinstance(response, Mapping) or len(response) != 1 or self._index not in response:
+            raise IncompatibleMappingError("Expected settings for exactly one search index")
+        index_info = next(iter(response.values()))
+        if not isinstance(index_info, Mapping):
+            raise IncompatibleMappingError("Search index settings are invalid")
+        settings = index_info.get("settings")
+        defaults = index_info.get("defaults", {})
+        if not isinstance(settings, Mapping) or not isinstance(defaults, Mapping):
+            raise IncompatibleMappingError("Search index settings are invalid")
+        for key in ("index.default_pipeline", "index.final_pipeline"):
+            if settings.get(key, defaults.get(key, "_none")) != "_none":
+                raise IncompatibleMappingError("Search index ingest pipeline is incompatible")
 
     async def validate_mapping(self) -> None:
         """Check the live mapping without creating or modifying the index."""
         response = await self._client.indices.get_mapping(index=self._index)
-        if len(response) != 1:
+        response = getattr(response, "body", response)
+        if not isinstance(response, Mapping) or len(response) != 1 or self._index not in response:
             raise IncompatibleMappingError("Expected exactly one search index")
         index_info: Any = next(iter(response.values()))
         mapping = index_info.get("mappings") if isinstance(index_info, Mapping) else None

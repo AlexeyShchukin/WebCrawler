@@ -12,6 +12,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from alembic import command
+from crawler_content.bootstrap import bootstrap
 from crawler_content.migration_settings import database_url_from_environment
 
 
@@ -44,6 +45,17 @@ def isolated_database() -> Iterator[str]:
     previous = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = test_url
     try:
+        command.upgrade(Config("alembic.ini"), "0002_outbox_retry_schedule")
+
+        async def prepare_ownership() -> None:
+            engine = create_async_engine(test_url)
+            try:
+                async with engine.begin() as connection:
+                    await bootstrap(connection)
+            finally:
+                await engine.dispose()
+
+        asyncio.run(prepare_ownership())
         command.upgrade(Config("alembic.ini"), "head")
         yield test_url
     finally:

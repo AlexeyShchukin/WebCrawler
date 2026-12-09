@@ -26,7 +26,7 @@ async def test_indexed_page_details_order_keywords_and_do_not_require_elasticsea
     saved = await persistence.prepare(event, extracted(), (
         KeywordScore("zeta", 0.2), KeywordScore("beta", 0.4), KeywordScore("alpha", 0.4),
     ))
-    await persistence.complete(saved.page_id, event.fetch_attempt)
+    await persistence.complete(saved.page_id, event.fetch_attempt, projection_version=saved.projection_version)
     search = SimpleNamespace(search=AsyncMock(side_effect=ElasticConnectionError("sensitive-url")))
     app = create_app(session_factory=sessions, search_client=search)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -76,7 +76,7 @@ async def test_real_search_and_page_http_contract(sessions, isolated_search_inde
         content = replace(extracted(), title=title, text=text)
         saved = await persistence.prepare(event, content, (KeywordScore("searchable", 0.5),))
         await projection.upsert(saved)
-        await persistence.complete(saved.page_id, event.fetch_attempt)
+        await persistence.complete(saved.page_id, event.fetch_attempt, projection_version=saved.projection_version)
         records.append((saved.page_id, event))
     await client.indices.refresh(index=index)
     app = create_app(session_factory=sessions, search_client=search)
@@ -113,7 +113,7 @@ async def test_page_details_survive_actual_elasticsearch_outage(sessions):
     persistence = ContentPersistence(sessions)
     event = page_event()
     saved = await persistence.prepare(event, extracted(), ())
-    await persistence.complete(saved.page_id, event.fetch_attempt)
+    await persistence.complete(saved.page_id, event.fetch_attempt, projection_version=saved.projection_version)
     transport = AsyncElasticsearch("http://127.0.0.1:1", request_timeout=0.2, max_retries=0)
     try:
         app = create_app(session_factory=sessions, search_client=SearchClient(transport, "unavailable"))

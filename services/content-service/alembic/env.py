@@ -3,13 +3,15 @@
 import asyncio
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from crawler_content.migration_settings import database_url_for_alembic_config
-from crawler_content.migration_settings import database_url_from_environment
+from alembic import context
+from crawler_content.migration_settings import (
+    database_url_for_alembic_config,
+    database_url_from_environment,
+)
 from crawler_content.models import Base
 
 config = context.config
@@ -40,6 +42,8 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=target_metadata)
 
     with context.begin_transaction():
+        if connection.exec_driver_sql("SELECT session_user").scalar_one() == "content_migrator":
+            connection.exec_driver_sql("SET ROLE content_owner")
         context.run_migrations()
 
 

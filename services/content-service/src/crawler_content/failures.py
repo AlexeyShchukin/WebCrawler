@@ -13,6 +13,7 @@ from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from crawler_content.domain.extraction import UnsupportedContentTypeError
+from crawler_content.domain.types import ProjectionToken
 from crawler_content.storage import (
     ObjectNotFoundError,
     StorageConnectionError,
@@ -23,6 +24,14 @@ from crawler_content.storage import (
 
 class ContentParsingError(Exception):
     """The HTML parser could not process this document."""
+
+
+class ProjectionSuperseded(Exception):
+    """A newer pending projection must be retried from committed state."""
+
+    def __init__(self, token: ProjectionToken) -> None:
+        super().__init__("Projection changed before settlement")
+        self.token = token
 
 
 class FailureDisposition(StrEnum):
@@ -40,6 +49,8 @@ class FailureDecision:
 
 def classify_failure(error: Exception) -> FailureDecision:
     """Return a final category only for confirmed, document-specific failures."""
+    if isinstance(error, ProjectionSuperseded):
+        return FailureDecision(FailureDisposition.RETRYABLE)
     final = (
         (ObjectNotFoundError, FailureCategory.INTERNAL, "Stored content was not found"),
         (StorageSizeError, FailureCategory.RESPONSE_TOO_LARGE, "Stored content exceeds the size limit"),

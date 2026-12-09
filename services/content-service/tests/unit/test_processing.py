@@ -1,9 +1,11 @@
-﻿from unittest.mock import AsyncMock
+import inspect
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from crawler_contracts import PageFetchedEvent
 
+from crawler_content.application.persistence import ContentPersistence
 from crawler_content.application.processing import ContentProcessor, ProcessingResult
 from crawler_content.storage import ObjectNotFoundError
 
@@ -14,17 +16,22 @@ def event():
                             content_type='text/html', content_ref='key')
 
 
+def test_completion_requires_sent_projection_version():
+    parameter = inspect.signature(ContentPersistence.complete).parameters["projection_version"]
+    assert parameter.default is inspect.Parameter.empty
+
+
 @pytest.mark.asyncio
 async def test_missing_object_records_final_failure():
     persistence = AsyncMock()
     persistence.claim_existing.return_value = (False, None)
-    persistence.load.return_value = None
+    persistence.fail_extraction.return_value = None
     storage = AsyncMock()
     storage.read.side_effect = ObjectNotFoundError('secret')
     processor = ContentProcessor(persistence, storage, AsyncMock(), AsyncMock(), 50)
     await processor.process(event())
-    assert persistence.fail.await_count == 1
-    assert 'secret' not in persistence.fail.await_args.args[2]
+    assert persistence.fail_extraction.await_count == 1
+    assert 'secret' not in persistence.fail_extraction.await_args.args[2]
 
 
 @pytest.mark.asyncio

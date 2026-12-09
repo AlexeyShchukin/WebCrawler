@@ -8,13 +8,15 @@ from uuid import uuid4
 import pytest
 from crawler_contracts import FailureCategory, FailureStage, PageFailedEvent
 from sqlalchemy import event as sqlalchemy_event
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from crawler_content.application.persistence import (
     ContentPersistence,
     ExistingGenerationError,
 )
-from crawler_content.domain.types import KeywordScore
+from crawler_content.domain.types import KeywordScore, ProjectionToken
 from crawler_content.models import OutboxEvent, Page, ProcessedEvent
 
 from . import test_persistence
@@ -27,6 +29,27 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 async def events(sessions, crawl_id):
     async with sessions() as session:
         return list(await session.scalars(select(OutboxEvent).where(OutboxEvent.payload["crawl_id"].astext == str(crawl_id))))
+
+
+@pytest.mark.parametrize("category", [FailureCategory.INDEXING, FailureCategory.INTERNAL, FailureCategory.PARSING])
+async def test_legacy_failure_cannot_settle_pending_projection_without_sent_version(sessions, category):
+    event = page_event()
+    persistence = ContentPersistence(sessions)
+    original = await persistence.prepare(event, extracted(), ())
+    async with persistence.maintenance([original.page_id]) as session:
+        page = await session.get(Page, original.page_id)
+        page.title = "Newer projection"
+    current = await persistence.load(event)
+    assert current.projection_version > original.projection_version
+
+    if category == FailureCategory.INDEXING:
+        with pytest.raises(ValueError, match="fail_indexing"):
+            await persistence.fail(event, category, "old rejection")
+    else:
+        await persistence.fail(event, category, "late extraction error")
+
+    assert await persistence.load(event) == current
+    assert await events(sessions, event.crawl_id) == []
 
 
 async def test_failure_before_extraction_is_atomic_and_idempotent(sessions):
@@ -51,8 +74,11 @@ async def test_index_failure_retains_saved_content_and_prevents_success(sessions
     event = page_event()
     persistence = ContentPersistence(sessions)
     page = await persistence.prepare(event, extracted(), (KeywordScore("term", 1.0),))
-    await persistence.fail(event, FailureCategory.INDEXING, "Index rejected document")
-    await persistence.complete(page.page_id, event.fetch_attempt)
+    await persistence.fail_indexing(
+        ProjectionToken(page.page_id, event.fetch_attempt, page.projection_version),
+        FailureCategory.INDEXING, "Index rejected document",
+    )
+    await persistence.complete(page.page_id, event.fetch_attempt, projection_version=page.projection_version)
     failed = await persistence.load(event)
     assert (failed.state, failed.text, failed.links, failed.keywords) == (
         "failed", page.text, page.links, page.keywords)
@@ -63,7 +89,7 @@ async def test_success_cannot_be_replaced_by_failure(sessions):
     event = page_event()
     persistence = ContentPersistence(sessions)
     page = await persistence.prepare(event, extracted(), ())
-    await persistence.complete(page.page_id, 1)
+    await persistence.complete(page.page_id, 1, projection_version=page.projection_version)
     await persistence.fail(event, FailureCategory.PARSING, "late failure")
     assert (await persistence.load(event)).state == "indexed"
     assert {row.routing_key for row in await events(sessions, event.crawl_id)} == {"links.extracted", "page.processed"}
@@ -109,7 +135,9 @@ async def test_fail_and_complete_race_has_one_terminal_outcome(sessions):
     persistence = ContentPersistence(sessions)
     page = await persistence.prepare(event, extracted(), ())
     await asyncio.wait_for(asyncio.gather(
-        persistence.fail(event, FailureCategory.INDEXING, "failed"), persistence.complete(page.page_id, 1)), 10)
+        persistence.fail_indexing(ProjectionToken(page.page_id, 1, page.projection_version),
+                                  FailureCategory.INDEXING, "failed"),
+        persistence.complete(page.page_id, 1, projection_version=page.projection_version)), 10)
     status = (await persistence.load(event)).state
     routes = {row.routing_key for row in await events(sessions, event.crawl_id)}
     assert (status, routes) in [("failed", {"page.failed"}), ("indexed", {"links.extracted", "page.processed"})]
@@ -136,6 +164,53 @@ async def test_new_attempt_can_fail_before_extraction_without_old_content(sessio
     assert (failed.title, failed.text, failed.links, failed.keywords) == (None, None, (), ())
     rows = await events(sessions, old.crawl_id)
     assert len(rows) == 1 and rows[0].payload["fetch_attempt"] == 2
+
+
+async def test_new_attempt_failure_runtime_rolls_back_and_replaces_keywords(isolated_database):
+    url = make_url(isolated_database)
+    assert url.host == "127.0.0.1" and url.port == 55439
+    admin = create_async_engine(isolated_database)
+    async with admin.begin() as connection:
+        await connection.execute(text("ALTER ROLE content_runtime LOGIN PASSWORD 'runtime-test-only'"))
+    runtime = create_async_engine(url.set(username="content_runtime", password="runtime-test-only"))
+    sessions = async_sessionmaker(runtime, expire_on_commit=False)
+    persistence = ContentPersistence(sessions)
+    try:
+        async with runtime.connect() as connection:
+            assert (await connection.execute(text("SELECT session_user, current_user"))).one() == (
+                "content_runtime", "content_runtime")
+            assert not await connection.scalar(text("SELECT rolsuper FROM pg_roles WHERE rolname=current_user"))
+        old = page_event()
+        newer = old.model_copy(update={"event_id": uuid4(), "fetch_attempt": 3, "content_ref": "missing"})
+        original = await persistence.prepare(old, extracted(), (KeywordScore("runtimefailterm", 1.0),))
+
+        def fail_outbox(_conn, _cursor, statement, _parameters, _context, _executemany):
+            if statement.upper().startswith("INSERT INTO OUTBOX_EVENTS"):
+                raise RuntimeError("injected outbox failure")
+
+        sqlalchemy_event.listen(runtime.sync_engine, "before_cursor_execute", fail_outbox)
+        try:
+            with pytest.raises(RuntimeError, match="injected outbox failure"):
+                await persistence.fail(newer, FailureCategory.INTERNAL, "missing")
+        finally:
+            sqlalchemy_event.remove(runtime.sync_engine, "before_cursor_execute", fail_outbox)
+        assert await persistence.load(old) == original
+        async with sessions() as session:
+            assert await session.scalar(select(ProcessedEvent.id).where(ProcessedEvent.event_id == newer.event_id)) is None
+        assert await events(sessions, old.crawl_id) == []
+
+        await persistence.fail(newer, FailureCategory.INTERNAL, "missing")
+        failed = await persistence.load(newer)
+        assert (failed.page_id, failed.fetch_attempt, failed.projection_version, failed.state) == (
+            original.page_id, 3, 4, "failed")
+        assert (failed.title, failed.text, failed.links, failed.keywords) == (None, None, (), ())
+        await persistence.fail(newer, FailureCategory.INTERNAL, "missing")
+        assert len(await events(sessions, old.crawl_id)) == 1
+    finally:
+        await runtime.dispose()
+        async with admin.begin() as connection:
+            await connection.execute(text("ALTER ROLE content_runtime PASSWORD NULL"))
+        await admin.dispose()
 
 
 async def test_concurrent_duplicate_failures_create_one_event(sessions):

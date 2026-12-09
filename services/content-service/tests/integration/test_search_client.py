@@ -63,6 +63,58 @@ async def test_existing_incompatible_index_is_not_recreated(isolated_search_inde
     assert (await client.get(index=index, id=page_id))["_source"]["title"] == "preserve"
 
 
+
+
+
+
+
+
+
+
+@pytest.mark.parametrize("setting", ["default_pipeline", "final_pipeline"])
+async def test_ingest_pipeline_blocks_startup_and_document_writes(isolated_search_index, setting):
+    client, index = isolated_search_index
+    pipeline = index + "-pipeline"
+    await client.ingest.put_pipeline(id=pipeline, processors=[{"set": {"field": "title", "value": "changed"}}])
+    try:
+        search = SearchClient(client, index)
+        await search.ensure_index()
+        await client.indices.put_settings(index=index, settings={"index": {setting: pipeline}})
+        with pytest.raises(IncompatibleMappingError):
+            await search.ensure_index()
+        page_id = uuid4()
+        document = {"page_id": str(page_id), "crawl_id": str(uuid4()), "url": "https://example.test/",
+                    "title": "original", "text": "body", "keywords": []}
+        with pytest.raises(IncompatibleMappingError):
+            await search.index_document(page_id, 1, document)
+        assert not await client.exists(index=index, id=str(page_id))
+        await client.indices.put_settings(index=index, settings={"index": {setting: "_none"}})
+        await search.index_document(page_id, 1, document)
+        assert (await client.get(index=index, id=str(page_id)))["_source"] == document
+    finally:
+        await client.ingest.delete_pipeline(id=pipeline)
+
+
+async def test_template_pipeline_is_rejected_after_index_creation(isolated_search_index):
+    client, index = isolated_search_index
+    pipeline, template = index + "-pipeline", index + "-template"
+    await client.ingest.put_pipeline(id=pipeline, processors=[{"set": {"field": "title", "value": "changed"}}])
+    try:
+        await client.indices.put_index_template(
+            name=template, index_patterns=[index], priority=500,
+            template={"settings": {"index.default_pipeline": pipeline}},
+        )
+        search = SearchClient(client, index)
+        with pytest.raises(IncompatibleMappingError):
+            await search.ensure_index()
+        assert await client.indices.exists(index=index)
+    finally:
+        await client.indices.delete_index_template(name=template)
+        if await client.indices.exists(index=index):
+            await client.indices.put_settings(index=index, settings={"index": {"default_pipeline": "_none"}})
+        await client.ingest.delete_pipeline(id=pipeline)
+
+
 async def test_transport_timeout_is_distinct_and_not_retried():
     connections = []
     release = asyncio.Event()
