@@ -15,7 +15,7 @@ docker compose --env-file .env --profile services up -d postgres rabbitmq-init m
 docker compose --env-file .env --profile services up -d content
 ```
 
-Compose waits for the migration job and dependency initializers before starting Content. Initial bootstrap, index provisioning and deployment cutover require operator action. S9.3 startup has been verified on isolated services; cutover and rollback remain to be rehearsed.
+Compose waits for the migration job and dependency initializers before starting Content. Initial bootstrap, index provisioning and the deployment cutover require operator action; S9.3 startup on real services and PV5 cutover/rollback are not yet verified.
 
 | Setting | Default / requirement |
 | --- | --- |
@@ -70,7 +70,7 @@ duplicate input deliveries, which Content handles idempotently; do not generate 
 
 ## Internal read API
 
-These read-only endpoints are intended for the API Service on the internal network. The application factory accepts injected adapters; `create_app(managed=True)` instead owns the runtime resources and requires the verified index name and UUID. The image starts the managed application; initial database and index provisioning require operator action. The public API Service is not implemented by this contract.
+These read-only endpoints are intended for the API Service on the internal network. The application factory accepts injected adapters; `create_app(managed=True)` instead owns the runtime resources and requires the verified index name and UUID. The image starts the managed application; the remaining deployment wiring is pending. The public API Service is not implemented by this contract.
 
 - `GET /internal/search?q=...&limit=20&offset=0&crawl_id=<uuid>` searches the Content Elasticsearch projection. The trimmed query must contain 1–500 characters; a fully double-quoted query searches a phrase and an empty quoted phrase is invalid. `limit` is 1–100, `offset` is nonnegative, and their sum must not exceed 10,000. The optional `crawl_id` restricts results to one crawl. The JSON response contains `items`, `total`, `limit`, and `offset`; each item contains `page_id`, `crawl_id`, `url`, `title`, `score`, and optional `highlights`. Highlights are currently `null`.
 - `GET /internal/pages/{page_id}` reads Content PostgreSQL and returns indexed page metadata and ordered keyword/score pairs. Missing, incomplete, and failed pages return 404. Raw HTML, extracted page text, object-storage references, and internal diagnostics are not included.
@@ -83,7 +83,7 @@ In managed mode `/health` checks the database, object bucket, validated Elastics
 
 ## Search index rebuild procedure
 
-**Status:** The rebuild command creates or resumes a target and validates it. Deployment activation and rollback remain separate operator procedures.
+**Status:** The rebuild command creates or resumes a target and validates it. Deployment activation and rollback are outside this procedure and remain to be implemented and rehearsed in PV5.
 
 PostgreSQL `content_db` is authoritative. Rebuilding the Elasticsearch projection requires a maintenance window: Content ingestion and internal search/page-detail endpoints are unavailable while all Content replicas are stopped. Duration depends on the number of indexed pages and indexing throughput. RabbitMQ keeps already published, unacknowledged Content deliveries for redelivery; Frontier's committed outbox retains events that have not yet been published. Keep PostgreSQL, Elasticsearch and RabbitMQ running and healthy during the window.
 
