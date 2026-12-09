@@ -28,3 +28,14 @@ These read-only endpoints are intended for the API Service on the internal netwo
 Invalid parameters return 422. An unavailable required backend returns 503 with a sanitized message; a search document missing required fields returns a sanitized 500. Search depends on Elasticsearch, while page details depend on PostgreSQL; neither endpoint silently falls back to the other backend. Indexed results are near-real-time and may not appear until Elasticsearch refreshes its index.
 
 Titles, URLs, keywords, and any future highlight content originate from untrusted pages. Consumers that render these strings in HTML must escape them for their output context.
+
+
+## Search index rebuild
+
+Stop and drain all Content replicas and freeze writes to Content PostgreSQL and the target Elasticsearch index throughout the rebuild, retries and validation. Retain the active index and pending broker deliveries. Set `ELASTICSEARCH_URL` and `ELASTICSEARCH_INDEX`, then run:
+
+```text
+uv run python -m crawler_content.search.rebuild --target-index crawler-pages-v2 --batch-size 100 --sample-page-id <uuid> --sample-word <word> --sample-phrase "<phrase>"
+```
+
+The command streams indexed pages and keyword relationships, preserving page IDs and PostgreSQL projection versions. It creates or resumes a dedicated target, checks document count and a representative document and search queries, and does not publish events or change Content state. For an empty database omit the sample options. On failure it returns nonzero; repeat only while the same write freeze remains in place. Activation and rollback are separate operator procedures.
