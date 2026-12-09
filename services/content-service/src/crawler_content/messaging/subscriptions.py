@@ -6,7 +6,11 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from aio_pika import connect_robust
-from aio_pika.abc import AbstractRobustChannel, AbstractRobustConnection
+from aio_pika.abc import (
+    AbstractExchange,
+    AbstractRobustChannel,
+    AbstractRobustConnection,
+)
 from aiormq.abc import AbstractChannel
 
 from crawler_content.application.processing import ContentProcessor
@@ -74,6 +78,7 @@ class ConsumerSubscription:
     channel: AbstractRobustChannel
     consumer_tag: str
     publisher_channel: AbstractRobustChannel
+    topic: AbstractExchange | None = None
 
 
 @asynccontextmanager
@@ -83,6 +88,8 @@ async def open_subscription(
         *,
         prefetch_count: int,
         concurrency: int,
+        inflight: set[asyncio.Task] | None = None,
+        require_topic: bool = False,
 ) -> AsyncIterator[ConsumerSubscription]:
     """Use broker-managed topology and close the connection on exit or setup failure."""
     if prefetch_count <= 0 or concurrency <= 0:
@@ -96,14 +103,24 @@ async def open_subscription(
             on_return_raises=True
         )
         exchange = await publisher_channel.get_exchange("crawler.dlx", ensure=True)
+        topic = await publisher_channel.get_exchange("crawler.topic", ensure=True) if require_topic else None
         queue = await channel.get_queue(INPUT_QUEUE, ensure=True)
-        tag = await queue.consume(
-            consumer_callback(processor, exchange, concurrency=concurrency),
-            no_ack=False
-        )
+        callback = consumer_callback(processor, exchange, concurrency=concurrency)
+
+        async def tracked(message):
+            task = asyncio.current_task()
+            if inflight is not None and task is not None:
+                inflight.add(task)
+            try:
+                await callback(message)
+            finally:
+                if inflight is not None and task is not None:
+                    inflight.discard(task)
+
+        tag = await queue.consume(tracked if inflight is not None else callback, no_ack=False)
         if not tag:
             raise RuntimeError("RabbitMQ did not provide a consumer tag")
-        yield ConsumerSubscription(connection, channel, tag, publisher_channel)
+        yield ConsumerSubscription(connection, channel, tag, publisher_channel, topic)
     except BaseException:
         try:
             await connection.close()

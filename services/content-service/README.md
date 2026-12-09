@@ -4,6 +4,38 @@ Consumes fetched HTML pages, extracts text, links, and keywords, persists conten
 
 `CONTENT_MAX_KEYWORDS` limits the number of keywords extracted per page. It accepts values from 1 to 1000 and defaults to 50. This setting does not truncate keywords already stored for previously processed pages.
 
+## Configuration and startup
+
+Managed startup requires a migrated `content_db`, the separately provisioned `content_runtime` and `content_migrator` logins, and a previously validated concrete Elasticsearch index. Use the existing privileged Content bootstrap after revision `0002` to transfer ownership before upgrading to `0003`; provision passwords through the deployment's secret mechanism. The migration job runs as `content_migrator`, while Content runs as `content_runtime`. Never use the bootstrap credentials for the runtime service. The bootstrap is not run automatically by Compose.
+
+Copy the repository `.env.example` to `.env` and set the service credentials, `ELASTICSEARCH_INDEX` and the matching verified `ELASTICSEARCH_INDEX_UUID`. These values are required; the sample UUID is a placeholder, not a validated index. The managed search client does not create a missing index. Once prerequisites are provisioned, start the existing dependencies and Content from the repository root:
+
+```text
+docker compose --env-file .env --profile services up -d postgres rabbitmq-init minio-init elasticsearch
+docker compose --env-file .env --profile services up -d content
+```
+
+Compose waits for the migration job and dependency initializers before starting Content. Initial bootstrap, index provisioning and deployment cutover require operator action. S9.3 startup has been verified on isolated services; cutover and rollback remain to be rehearsed.
+
+| Setting | Default / requirement |
+| --- | --- |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `CONTENT_DATABASE_HOST`, `CONTENT_DATABASE_PORT`, `CONTENT_DATABASE_NAME` | Component-built PostgreSQL URL; Compose supplies separate role credentials, `postgres:5432` and `content_db`. `DATABASE_URL`, if supplied, takes precedence. |
+| `RABBITMQ_USER`, `RABBITMQ_PASSWORD`, `RABBITMQ_HOST`, `RABBITMQ_PORT` | Component-built broker URL; Compose supplies credentials and `rabbitmq:5672`. `RABBITMQ_URL`, if supplied, takes precedence. |
+| `ELASTICSEARCH_URL`, `ELASTICSEARCH_INDEX`, `ELASTICSEARCH_INDEX_UUID` | Endpoint and verified concrete index identity; name and UUID are required for managed startup. |
+| `ELASTICSEARCH_REQUEST_TIMEOUT_SECONDS` | `10`; transport retries are disabled. |
+| `OBJECT_STORAGE_ENDPOINT`, `OBJECT_STORAGE_ACCESS_KEY`, `OBJECT_STORAGE_SECRET_KEY`, `OBJECT_STORAGE_BUCKET` | Required object-storage endpoint, credentials and bucket. |
+| `OBJECT_STORAGE_CONNECT_TIMEOUT_SECONDS`, `OBJECT_STORAGE_READ_TIMEOUT_SECONDS`, `OBJECT_STORAGE_TOTAL_TIMEOUT_SECONDS` | `5`, `15`, `30`. |
+| `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW`, `DATABASE_POOL_TIMEOUT_SECONDS` | `5`, `10`, `30`. |
+| `OUTBOX_POLL_INTERVAL_SECONDS` | `1`; retry backoff is capped at 30 seconds. |
+| `CONTENT_CONCURRENCY`, `CONTENT_PREFETCH_COUNT` | `4`, `4`; positive values. |
+| `CONTENT_MAX_BODY_BYTES`, `CONTENT_MAX_TEXT_CHARS`, `CONTENT_MAX_TITLE_CHARS`, `CONTENT_MAX_LINKS` | `52428800`, `1000000`, `2048`, `1000`. |
+| `CONTENT_MAX_KEYWORDS` | `50`; accepted range `1..1000`. |
+| `RAW_CONTENT_RETENTION_DAYS` | MinIO initializer policy, default `30` days; it is not a Content application setting. |
+
+Configuration values are read from the process environment. Do not put credentials in command-line arguments or logs. Processing logs include event, crawl and URL IDs, stage, duration, outcome and failure disposition; they do not include source URLs, raw HTML or exception messages.
+
+Raw snapshots can expire according to the object-storage retention policy. A pending page whose extracted state was already committed can resume from PostgreSQL; if the object is missing before extraction is committed, Content records a terminal failure. A new crawl is needed to retry a terminal missing-object or parsing failure. Search remains near-real-time: an indexed document may not be visible until Elasticsearch refreshes.
+
 ## Outbox retry state
 
 Pending events with a temporary publication error are retried individually, with exponential delays capped at 30 seconds. A bad route therefore does not prevent other ready events from being published. An event whose exchange is not configured or whose payload cannot be serialized is retained with `failed_at` and `last_publish_error` set; it requires operator review.
@@ -18,9 +50,27 @@ WHERE event_id = :event_id AND published_at IS NULL AND failed_at IS NOT NULL;
 
 Publication is at least once; downstream consumers must remain idempotent.
 
+## Replay a Content DLQ delivery
+
+After investigating and correcting the cause, pause all Content consumers before replaying. Pending infrastructure failures can resume from the original event; replay of a terminal failed generation does not reset it or turn it into a later success. Use a new crawl when terminal failure requires reprocessing. Do not edit the event or allocate a new event ID.
+
+Ensure the durable
+`page.fetched.content.queue` and `page.fetched.content.dlq` queues exist and configure `RABBITMQ_URL` using the
+deployment's normal secret mechanism. From the Content service environment, run:
+
+```text
+uv run python -m crawler_content.messaging.replay
+```
+
+Each invocation replays at most one DLQ delivery. It sends the original body and message ID as a persistent message
+through the default exchange to `page.fetched.content.queue`, with mandatory routing and publisher confirms. The DLQ
+delivery is acknowledged only after confirmation; a return, timeout or lost connection leaves it available for
+redelivery. Repeat deliberately for each reviewed delivery, then resume consumers. A lost confirmation can produce
+duplicate input deliveries, which Content handles idempotently; do not generate a new event ID or edit the body.
+
 ## Internal read API
 
-These read-only endpoints are intended for the API Service on the internal network. The current application factory accepts a Content PostgreSQL session factory and a search client; managed startup and readiness are implemented in stage S9. The public API Service is not implemented by this contract.
+These read-only endpoints are intended for the API Service on the internal network. The application factory accepts injected adapters; `create_app(managed=True)` instead owns the runtime resources and requires the verified index name and UUID. The image starts the managed application; initial database and index provisioning require operator action. The public API Service is not implemented by this contract.
 
 - `GET /internal/search?q=...&limit=20&offset=0&crawl_id=<uuid>` searches the Content Elasticsearch projection. The trimmed query must contain 1–500 characters; a fully double-quoted query searches a phrase and an empty quoted phrase is invalid. `limit` is 1–100, `offset` is nonnegative, and their sum must not exceed 10,000. The optional `crawl_id` restricts results to one crawl. The JSON response contains `items`, `total`, `limit`, and `offset`; each item contains `page_id`, `crawl_id`, `url`, `title`, `score`, and optional `highlights`. Highlights are currently `null`.
 - `GET /internal/pages/{page_id}` reads Content PostgreSQL and returns indexed page metadata and ordered keyword/score pairs. Missing, incomplete, and failed pages return 404. Raw HTML, extracted page text, object-storage references, and internal diagnostics are not included.
@@ -29,6 +79,7 @@ Invalid parameters return 422. An unavailable required backend returns 503 with 
 
 Titles, URLs, keywords, and any future highlight content originate from untrusted pages. Consumers that render these strings in HTML must escape them for their output context.
 
+In managed mode `/health` checks the database, object bucket, validated Elasticsearch identity and live consumer and publisher/monitor tasks. During shutdown, consumer cancellation has up to two five-second operations, worker and delivery drain has ten seconds plus two seconds after cancellation, and each of the four resource cleanup operations has up to five seconds; a timed-out cleanup is cancelled and later resources are still closed. A cleanup operation or worker that suppresses cancellation can remain pending and prevent process exit; an external process stop deadline is needed for that case. Synchronous HTML extraction runs in a child process that is terminated when its delivery is cancelled; abandoned deliveries remain unacknowledged and can be redelivered. Concurrent extractions are bounded by the consumer concurrency setting. Compose gives the service 60 seconds to stop before forced termination; deployment must preserve a comparable external deadline.
 
 ## Search index rebuild procedure
 

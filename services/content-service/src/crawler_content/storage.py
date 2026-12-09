@@ -109,3 +109,10 @@ class ObjectStorage:
             raise StorageTimeoutError("Object storage request timed out") from error
         except (EndpointConnectionError, ConnectionClosedError, ResponseStreamingError) as error:
             raise StorageConnectionError("Object storage connection failed") from error
+
+    async def healthcheck(self) -> None:
+        """Verify access to the configured bucket without reading an object."""
+        if self._client is None:
+            raise RuntimeError("Object storage client is not open")
+        async with asyncio.timeout(self._settings.object_storage_connect_timeout_seconds):
+            await self._client.head_bucket(Bucket=self._settings.object_storage_bucket)
