@@ -8,6 +8,8 @@ Consumes fetched HTML pages, extracts text, links, and keywords, persists conten
 
 Managed startup requires a migrated `content_db`, the separately provisioned `content_runtime` and `content_migrator` logins, and a previously validated concrete Elasticsearch index. Use the existing privileged Content bootstrap after revision `0002` to transfer ownership before upgrading to `0003`; provision passwords through the deployment's secret mechanism. The migration job runs as `content_migrator`, while Content runs as `content_runtime`. Never use the bootstrap credentials for the runtime service. The bootstrap is not run automatically by Compose.
 
+Managed startup also requires Elasticsearch's effective `action.auto_create_index` to be `false`. Compose supplies this setting, but existing persistent or transient cluster settings take precedence and must be cleared or changed by the Elasticsearch operator. A matching index template must not allow automatic creation or define a data stream. Startup checks these settings and fails closed; the Elasticsearch credentials need permission to read cluster settings and index templates. Keep these settings and templates protected from changes while Content is running. Automatic creation is disabled for the whole Compose Elasticsearch cluster; explicit rebuild and provisioning can still create indices.
+
 Copy the repository `.env.example` to `.env` and set the service credentials, `ELASTICSEARCH_INDEX` and the matching verified `ELASTICSEARCH_INDEX_UUID`. These values are required; the sample UUID is a placeholder, not a validated index. The managed search client does not create a missing index. Once prerequisites are provisioned, start the existing dependencies and Content from the repository root:
 
 ```text
@@ -15,7 +17,7 @@ docker compose --env-file .env --profile services up -d postgres rabbitmq-init m
 docker compose --env-file .env --profile services up -d content
 ```
 
-Compose waits for the migration job and dependency initializers before starting Content. Initial bootstrap, index provisioning and the deployment cutover require operator action; S9.3 startup on real services and PV5 cutover/rollback are not yet verified.
+Compose waits for the migration job and dependency initializers before starting Content. Initial bootstrap, index provisioning and the deployment cutover require operator action.
 
 | Setting | Default / requirement |
 | --- | --- |
@@ -83,7 +85,7 @@ In managed mode `/health` checks the database, object bucket, validated Elastics
 
 ## Search index rebuild procedure
 
-**Status:** The rebuild command creates or resumes a target and validates it. Deployment activation and rollback are outside this procedure and remain to be implemented and rehearsed in PV5.
+**Status:** The rebuild command creates or resumes a target and validates it. Activation and rollback require the operator procedure below.
 
 PostgreSQL `content_db` is authoritative. Rebuilding the Elasticsearch projection requires a maintenance window: Content ingestion and internal search/page-detail endpoints are unavailable while all Content replicas are stopped. Duration depends on the number of indexed pages and indexing throughput. RabbitMQ keeps already published, unacknowledged Content deliveries for redelivery; Frontier's committed outbox retains events that have not yet been published. Keep PostgreSQL, Elasticsearch and RabbitMQ running and healthy during the window.
 
@@ -104,6 +106,12 @@ For a projection-version migration, add `--migration` to the rebuild command. Ea
    ```
 
 4. The command checks pipeline settings and bulk receipts, refreshes the target, compares its count with indexed PostgreSQL pages, checks every indexed page ID and projection version, verifies the full sample document, and runs both sample searches. For an empty database omit the three sample options. It exits nonzero on any failure. All PostgreSQL and target index writers must remain stopped throughout the rebuild, retries and validation; the command does not enforce this. Keep affected legacy indices frozen as well. If writes resume before a retry, choose a fresh target and begin another maintenance window. Count, ID and version checks do not compare every document's full content.
-5. After successful validation, record the concrete index name and `index.uuid` printed by the command. Keep the freeze in place through cutover. Activation with that verified identity and deployment rollback/recovery require the PV5 lifecycle and rehearsal; do not treat this command's success as completing those operations.
+5. After successful validation, record the concrete index name and `index.uuid` printed by the command. Keep the freeze in place through cutover. Configure every Content replica with that name and UUID; do not treat the rebuild command's success as completing activation or recovery.
 
-This procedure does not automatically delete indices, purge queues, or change page processing state. Deployment wiring remains to be implemented and verified in S9 before this procedure is used.
+The rollback decision is an operator procedure, not an automatic safety gate. A simple rollback is eligible only if all consumers and publishers have remained stopped since the drained checkpoint, no business changes or queue replays occurred, only the recorded migration and isolated target were written, and the previous index was verified usable. Preserve and compare the checkpoint's schema, configuration, page states, ledger and outbox IDs and payloads, and broker/DLQ evidence before restarting anything. An unchanged index UUID alone does not establish that its contents are usable.
+
+Once any consumer or publisher has resumed, simple rollback is closed even when page versions are unchanged. A publisher may have delivered an event whose confirmation was not committed to PostgreSQL. Re-freeze the system and prefer rebuilding forward from current PostgreSQL state. Any exceptional legacy recovery requires reconciliation of the exact checkpoint and current ledger/outbox IDs and payloads against broker/DLQ and Frontier consumption records; if effects cannot be reconciled, do not restart legacy workers or replay from the old checkpoint.
+
+After a rollback to revision `0002`, run the privileged Content bootstrap again before applying `0003` with `content_migrator`. The upgrade revokes the temporary schema privilege needed for function ownership transfer; rerunning the migration without bootstrap will fail.
+
+This procedure does not automatically delete indices, purge queues, or change page processing state. Cutover and rollback have been rehearsed on disposable services; the operator must evaluate the actual deployment checkpoint and side effects before recovery.

@@ -11,6 +11,7 @@ SERVICE = ROOT / "services/content-service"
 def test_content_deployment_wires_migration_and_runtime_separately():
     config = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     services = config["services"]
+    assert services["elasticsearch"]["environment"]["action.auto_create_index"] == "false"
     migration, content = services["content-migrate"], services["content"]
     assert migration["image"] == content["image"]
     assert migration["command"] == ["alembic", "upgrade", "head"]

@@ -7,7 +7,12 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from elasticsearch import AsyncElasticsearch, BadRequestError, ConnectionTimeout
+from elasticsearch import (
+    ApiError,
+    AsyncElasticsearch,
+    BadRequestError,
+    ConnectionTimeout,
+)
 
 from crawler_content.search.client import IncompatibleMappingError, SearchClient
 from crawler_content.search.mapping import search_index_mapping
@@ -63,6 +68,17 @@ async def test_existing_incompatible_index_is_not_recreated(isolated_search_inde
     assert (await client.get(index=index, id=page_id))["_source"]["title"] == "preserve"
 
 
+async def test_mapping_validation_checks_actual_result_window(isolated_search_index):
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    await client.indices.put_settings(index=index, settings={"index.max_result_window": 9999})
+    with pytest.raises(IncompatibleMappingError, match="result window"):
+        await search.validate_mapping()
+    await client.indices.put_settings(index=index, settings={"index.max_result_window": 10001})
+    await search.validate_mapping()
+
+
 async def test_deployment_validation_rejects_alias_uuid_mismatch_and_deleted_index(isolated_search_index):
     client, index = isolated_search_index
     search = SearchClient(client, index)
@@ -78,6 +94,31 @@ async def test_deployment_validation_rejects_alias_uuid_mismatch_and_deleted_ind
     await client.indices.delete(index=index)
     with pytest.raises(IncompatibleMappingError):
         await search.validate_deployment_index(index_uuid)
+    assert not await client.indices.exists(index=index)
+
+
+async def test_auto_creation_guard_and_deleted_target_race(isolated_search_index):
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    index_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    await search.validate_deployment_index(index_uuid)
+    template = index + "-template"
+    await client.indices.put_index_template(name=template, index_patterns=[index], allow_auto_create=True)
+    try:
+        with pytest.raises(IncompatibleMappingError, match="template"):
+            await search.validate_deployment_index(index_uuid)
+    finally:
+        await client.indices.delete_index_template(name=template)
+    validate = search.validate_pipelines
+
+    async def delete_after_validation():
+        await validate()
+        await client.indices.delete(index=index)
+
+    search.validate_pipelines = delete_after_validation
+    with pytest.raises(ApiError):
+        await search.index_document(uuid4(), 1, {"title": "test"})
     assert not await client.indices.exists(index=index)
 
 

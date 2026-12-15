@@ -1,5 +1,6 @@
 """Safe creation and validation of the Content search index."""
 
+import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -12,7 +13,12 @@ from crawler_content.failures import (
     FailureDisposition,
     classify_failure,
 )
-from crawler_content.schemas import SearchItem, SearchQuery, SearchResponse
+from crawler_content.schemas import (
+    _SEARCH_MAX_WINDOW,
+    SearchItem,
+    SearchQuery,
+    SearchResponse,
+)
 from crawler_content.search.mapping import search_index_mapping
 from crawler_content.settings import ContentSettings, ManagedContentSettings
 
@@ -180,10 +186,44 @@ class SearchClient:
 
         if not isinstance(expected_uuid, str) or not expected_uuid:
             raise IncompatibleMappingError("Search index identity is required")
+        await self.validate_auto_creation()
         await check_uuid()
         await self.validate_mapping()
         await self.validate_pipelines()
         await check_uuid()
+
+    async def validate_auto_creation(self) -> None:
+        """Require server-side protection against implicit target creation."""
+        result = await self._client.cluster.get_settings(flat_settings=True, include_defaults=True)
+        result = getattr(result, "body", result)
+        if not isinstance(result, Mapping):
+            raise IncompatibleMappingError("Search cluster settings are invalid")
+        value = None
+        for section in ("transient", "persistent", "defaults"):
+            settings = result.get(section, {})
+            if not isinstance(settings, Mapping):
+                raise IncompatibleMappingError("Search cluster settings are invalid")
+            if "action.auto_create_index" in settings:
+                value = settings["action.auto_create_index"]
+                break
+        if value not in (False, "false"):
+            raise IncompatibleMappingError("Search index automatic creation must be disabled")
+        result = await self._client.indices.get_index_template()
+        result = getattr(result, "body", result)
+        templates = result.get("index_templates") if isinstance(result, Mapping) else None
+        if not isinstance(templates, list):
+            raise IncompatibleMappingError("Search index templates are invalid")
+        for entry in templates:
+            template = entry.get("index_template") if isinstance(entry, Mapping) else None
+            if not isinstance(template, Mapping) or not isinstance(template.get("index_patterns"), list):
+                raise IncompatibleMappingError("Search index templates are invalid")
+            patterns = template["index_patterns"]
+            if any(not isinstance(pattern, str) for pattern in patterns):
+                raise IncompatibleMappingError("Search index templates are invalid")
+            if ((template.get("allow_auto_create") is True or "data_stream" in template)
+                    and any(re.fullmatch(re.escape(pattern).replace(r"\*", ".*").replace(r"\?", "."), self._index)
+                            for pattern in patterns)):
+                raise IncompatibleMappingError("Search index template permits automatic creation")
 
     async def validate_pipelines(self) -> None:
         """Reject ingest pipelines that can change the stored projection."""
@@ -221,6 +261,26 @@ class SearchClient:
         if (mapping.get("dynamic") != "strict" or mapping.get("properties") != expected["properties"]
                 or not isinstance(source, Mapping) or source not in ({}, {"enabled": True})):
             raise IncompatibleMappingError("Search index mapping is incompatible")
+        response = await self._client.indices.get_settings(
+            index=self._index, flat_settings=True, include_defaults=True,
+        )
+        response = getattr(response, "body", response)
+        if not isinstance(response, Mapping) or len(response) != 1 or self._index not in response:
+            raise IncompatibleMappingError("Search index settings are invalid")
+        index_info = response[self._index]
+        settings = index_info.get("settings") if isinstance(index_info, Mapping) else None
+        defaults = index_info.get("defaults", {}) if isinstance(index_info, Mapping) else None
+        if not isinstance(settings, Mapping) or not isinstance(defaults, Mapping):
+            raise IncompatibleMappingError("Search index settings are invalid")
+        value = settings.get("index.max_result_window", defaults.get("index.max_result_window"))
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise IncompatibleMappingError("Search index result window is invalid")
+        try:
+            window = int(value)
+        except ValueError as error:
+            raise IncompatibleMappingError("Search index result window is invalid") from error
+        if window < _SEARCH_MAX_WINDOW:
+            raise IncompatibleMappingError("Search index result window is too small")
 
 
 @asynccontextmanager

@@ -26,7 +26,7 @@ def api_error(status, error_type):
 @pytest.mark.asyncio
 async def test_index_document_uses_projection_version_and_validates_response():
     client = MagicMock()
-    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}, "defaults": {"index.max_result_window": "10000"}}})
     page_id = uuid4()
     client.index = AsyncMock(return_value={"_index": "pages", "_id": str(page_id), "_version": 3,
                                            "result": "created"})
@@ -90,8 +90,38 @@ def setup():
     client.index = AsyncMock(side_effect=index_result)
     client.indices.create = AsyncMock(return_value={"acknowledged": True})
     client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
-    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}, "defaults": {"index.max_result_window": "10000"}}})
+    client.cluster.get_settings = AsyncMock(return_value={"defaults": {"action.auto_create_index": "false"}})
+    client.indices.get_index_template = AsyncMock(return_value={"index_templates": []})
     return client, SearchClient(client, "pages")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings,templates,allowed", [
+    ({"defaults": {"action.auto_create_index": "false"}}, [], True),
+    ({"defaults": {"action.auto_create_index": "true"}}, [], False),
+    ({"defaults": {"action.auto_create_index": "false"},
+      "persistent": {"action.auto_create_index": "true"}}, [], False),
+    ({"persistent": {"action.auto_create_index": "true"},
+      "transient": {"action.auto_create_index": "false"}}, [], True),
+    ({"defaults": {"action.auto_create_index": "false"}},
+     [{"index_template": {"index_patterns": ["page*"], "allow_auto_create": True}}], False),
+    ({"defaults": {"action.auto_create_index": "false"}},
+     [{"index_template": {"index_patterns": ["pa?es"], "allow_auto_create": True}}], False),
+    ({"defaults": {"action.auto_create_index": "false"}},
+     [{"index_template": {"index_patterns": ["other*"], "allow_auto_create": True}}], True),
+    ({"defaults": {"action.auto_create_index": "false"}},
+     [{"index_template": {"index_patterns": ["page*"], "data_stream": {}}}], False),
+])
+async def test_auto_creation_configuration_is_safe(setup, settings, templates, allowed):
+    client, search = setup
+    client.cluster.get_settings = AsyncMock(return_value=settings)
+    client.indices.get_index_template = AsyncMock(return_value={"index_templates": templates})
+    if allowed:
+        await search.validate_auto_creation()
+    else:
+        with pytest.raises(IncompatibleMappingError):
+            await search.validate_auto_creation()
 
 
 @pytest.mark.asyncio
@@ -99,7 +129,7 @@ async def test_managed_validation_is_read_only_and_checks_identity(setup):
     client, search = setup
     client.indices.resolve_index = AsyncMock(return_value={"indices": [{"name": "pages"}],
                                                            "aliases": [], "data_streams": []})
-    client.indices.get_settings.return_value = {"pages": {"settings": {"index.uuid": "abc"}}}
+    client.indices.get_settings.return_value = {"pages": {"settings": {"index.uuid": "abc"}, "defaults": {"index.max_result_window": "10000"}}}
     await search.validate_deployment_index("abc")
     client.indices.create.assert_not_awaited()
     client.indices.get_mapping.assert_awaited_once()
@@ -130,6 +160,7 @@ async def test_managed_validation_detects_replaced_uuid(setup):
     client.indices.resolve_index = AsyncMock(return_value={"indices": [{"name": "pages"}]})
     client.indices.get_settings.side_effect = [
         {"pages": {"settings": {"index.uuid": "abc"}}},
+        {"pages": {"settings": {}, "defaults": {"index.max_result_window": "10000"}}},
         {"pages": {"settings": {"index.uuid": "abc"}}},
         {"pages": {"settings": {"index.uuid": "different"}}},
     ]
@@ -148,7 +179,7 @@ async def test_managed_validation_detects_replaced_uuid(setup):
 ])
 async def test_pipeline_settings_allow_unset_and_none(setup, settings, defaults):
     client, search = setup
-    client.indices.get_settings.return_value = {"pages": {"settings": settings, "defaults": defaults}}
+    client.indices.get_settings.return_value = {"pages": {"settings": settings, "defaults": {"index.max_result_window": "10000", **defaults}}}
     await search.ensure_index()
     await search.index_document(uuid4(), 1, {"text": "safe"})
     client.index.assert_awaited_once()
@@ -161,7 +192,7 @@ async def test_pipeline_settings_allow_unset_and_none(setup, settings, defaults)
 ])
 async def test_pipeline_settings_block_startup_and_writes(setup, section, key):
     client, search = setup
-    client.indices.get_settings.return_value = {"pages": {"settings": {}, section: {key: "transform"}}}
+    client.indices.get_settings.return_value = {"pages": {"settings": {}, "defaults": {"index.max_result_window": "10000"}, section: {key: "transform", "index.max_result_window": "10000"}}}
     with pytest.raises(IncompatibleMappingError):
         await search.ensure_index()
     with pytest.raises(IncompatibleMappingError):
@@ -223,6 +254,29 @@ async def test_mapping_read_failure_propagates(setup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("settings,defaults,valid", [
+    ({}, {"index.max_result_window": "10000"}, True),
+    ({"index.max_result_window": "10000"}, {"index.max_result_window": "9999"}, True),
+    ({"index.max_result_window": "12000"}, {}, True),
+    ({"index.max_result_window": "9999"}, {"index.max_result_window": "10000"}, False),
+    ({}, {"index.max_result_window": "9999"}, False),
+    ({}, {}, False),
+    ({"index.max_result_window": "invalid"}, {}, False),
+    ({"index.max_result_window": True}, {}, False),
+])
+async def test_mapping_validation_checks_effective_result_window(setup, settings, defaults, valid):
+    client, search = setup
+    client.indices.get_settings.return_value = {"pages": {"settings": settings, "defaults": defaults}}
+    if valid:
+        await search.validate_mapping()
+    else:
+        with pytest.raises(IncompatibleMappingError):
+            await search.validate_mapping()
+    client.indices.get_settings.assert_awaited_once_with(index="pages", flat_settings=True, include_defaults=True)
+    client.indices.put_settings.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["type", "dynamic", "source", "limit", "analyzer", "extra", "missing"])
 async def test_incompatible_mapping_fails_readiness_without_deletion(setup, change):
     client, search = setup
@@ -274,7 +328,9 @@ async def test_managed_open_validates_without_creating_index(monkeypatch):
     client.indices.create = AsyncMock()
     client.indices.resolve_index = AsyncMock(return_value={"indices": [{"name": "pages"}]})
     client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
-    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {"index.uuid": "abc"}}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {"index.uuid": "abc"}, "defaults": {"index.max_result_window": "10000"}}})
+    client.cluster.get_settings = AsyncMock(return_value={"defaults": {"action.auto_create_index": "false"}})
+    client.indices.get_index_template = AsyncMock(return_value={"index_templates": []})
     monkeypatch.setattr("crawler_content.search.client.AsyncElasticsearch", MagicMock(return_value=client))
     settings = ManagedContentSettings(
         database_url="postgresql+asyncpg://u:p@localhost/content_db", rabbitmq_url="amqp://localhost/",
@@ -293,7 +349,7 @@ async def test_managed_client_configures_one_transport_and_closes_on_exit(monkey
     client.close = AsyncMock()
     client.indices.create = AsyncMock(return_value={"acknowledged": True})
     client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
-    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}, "defaults": {"index.max_result_window": "10000"}}})
     constructor = MagicMock(return_value=client)
     monkeypatch.setattr("crawler_content.search.client.AsyncElasticsearch", constructor)
     settings = search_settings(elasticsearch_index="pages", elasticsearch_request_timeout_seconds=3)
@@ -323,7 +379,7 @@ async def test_managed_client_closes_when_body_raises(monkeypatch):
     client.close = AsyncMock()
     client.indices.create = AsyncMock(return_value={"acknowledged": True})
     client.indices.get_mapping = AsyncMock(return_value={"pages": {"mappings": search_index_mapping()}})
-    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}}})
+    client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}, "defaults": {"index.max_result_window": "10000"}}})
     monkeypatch.setattr("crawler_content.search.client.AsyncElasticsearch", MagicMock(return_value=client))
     with pytest.raises(RuntimeError, match="shutdown"):
         async with open_search_client(search_settings(elasticsearch_index="pages")):

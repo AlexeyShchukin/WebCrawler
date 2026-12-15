@@ -51,6 +51,7 @@ def test_compose_uses_disposable_network_and_test_only_credentials():
         address = ipaddress.ip_address(compose["services"][service]["networks"]["origin"]["ipv4_address"])
         assert address in network and address.is_global
     assert compose["services"]["postgres"]["tmpfs"] == ["/var/lib/postgresql/data"]
+    assert compose["services"]["elasticsearch"]["environment"]["action.auto_create_index"] == "false"
     assert compose["services"]["content"]["environment"]["POSTGRES_USER"] == "content_runtime"
     assert compose["services"]["content-migrate"]["environment"]["POSTGRES_USER"] == "content_migrator"
     assert compose["services"]["content"]["depends_on"]["content-migrate"]["condition"] == "service_completed_successfully"
