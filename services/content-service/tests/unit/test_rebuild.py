@@ -64,6 +64,7 @@ async def test_rebuild_uses_projection_version_and_shared_online_document(monkey
     await SearchProjection(persistence, search).upsert(page)
     publish = AsyncMock(return_value=1)
     monkeypatch.setattr("crawler_content.search.rebuild.prepare_target", AsyncMock())
+    monkeypatch.setattr("crawler_content.search.rebuild.SearchClient.validate_mapping", AsyncMock())
     monkeypatch.setattr("crawler_content.search.rebuild.SearchClient.validate_pipelines", AsyncMock())
     monkeypatch.setattr("crawler_content.search.rebuild.publish_batch", publish)
 

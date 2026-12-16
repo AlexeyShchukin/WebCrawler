@@ -21,6 +21,56 @@ broker_channel = test_broker_delivery.broker_channel
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+@pytest.mark.parametrize("window,accepted", [(9999, False), (10000, True), (10001, True), (None, True)])
+async def test_rebuild_target_result_window_matches_startup(rebuild_sessions, window, accepted):
+    client = AsyncElasticsearch(os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))
+    target, template = "content-test-" + uuid4().hex, "content-template-" + uuid4().hex
+    try:
+        if window is not None:
+            await client.indices.put_index_template(name=template, index_patterns=[target], priority=500,
+                                                    template={"settings": {"index.max_result_window": window}})
+        if accepted:
+            assert await rebuild(rebuild_sessions, client, target, "absent-active", create_only=True) == 0
+            from crawler_content.search.client import SearchClient
+            identity = (await client.indices.get_settings(index=target, flat_settings=True))[target]["settings"]["index.uuid"]
+            await SearchClient(client, target).validate_deployment_index(identity)
+        else:
+            with pytest.raises(RebuildError):
+                await rebuild(rebuild_sessions, client, target, "absent-active", create_only=True)
+            assert (await client.count(index=target))["count"] == 0
+    finally:
+        await client.options(ignore_status=404).indices.delete(index=target)
+        await client.options(ignore_status=404).indices.delete_index_template(name=template)
+        await client.close()
+
+
+async def test_rebuild_rechecks_result_window_before_success(rebuild_sessions, monkeypatch):
+    from crawler_content.search import rebuild as module
+
+    client = AsyncElasticsearch(os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))
+    target = "content-test-" + uuid4().hex
+    original = module.validate_rebuild
+    try:
+        monkeypatch.setenv("DATABASE_URL", rebuild_sessions.kw["bind"].url.render_as_string(hide_password=False))
+        monkeypatch.setenv("ELASTICSEARCH_URL", os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))
+        monkeypatch.setenv("ELASTICSEARCH_INDEX", "absent-active")
+
+        async def change_window(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            await client.indices.put_settings(index=target, settings={"index.max_result_window": 9999})
+            return result
+
+        monkeypatch.setattr(module, "validate_rebuild", change_window)
+        with pytest.raises(RebuildError, match="incompatible"):
+            await _run(target, 100, None, None, None, create_only=True)
+        with pytest.raises(RebuildError, match="incompatible"):
+            await rebuild(rebuild_sessions, client, target, "absent-active")
+        assert (await client.count(index=target))["count"] == 0
+    finally:
+        await client.options(ignore_status=404).indices.delete(index=target)
+        await client.close()
+
+
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_validation_termless_and_mixed_corpora(rebuild_sessions, mixed):
     from dataclasses import replace
@@ -129,8 +179,6 @@ async def test_termless_validation_rejects_partial_global_search(rebuild_session
 
 @pytest.mark.parametrize("setting", ["default_pipeline", "final_pipeline"])
 async def test_rebuild_refuses_template_pipeline_before_bulk(rebuild_sessions, setting):
-    from crawler_content.search.client import IncompatibleMappingError
-
     from .test_persistence import extracted, page_event
 
     client = AsyncElasticsearch(os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))
@@ -143,7 +191,7 @@ async def test_rebuild_refuses_template_pipeline_before_bulk(rebuild_sessions, s
         await client.ingest.put_pipeline(id=pipeline, processors=[{"set": {"field": "title", "value": "changed"}}])
         await client.indices.put_index_template(name=template, index_patterns=[target], priority=500,
                                                 template={"settings": {"index." + setting: pipeline}})
-        with pytest.raises(IncompatibleMappingError):
+        with pytest.raises(RebuildError, match="incompatible"):
             await rebuild(rebuild_sessions, client, target, "nonexistent-active")
         assert await client.indices.exists(index=target)
         assert not await client.exists(index=target, id=str(page.page_id))

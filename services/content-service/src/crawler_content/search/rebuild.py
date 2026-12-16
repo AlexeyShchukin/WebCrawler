@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from crawler_content.migration_settings import database_url_from_environment
 from crawler_content.models import Keyword, Page, PageKeyword
 from crawler_content.search.client import (
+    IncompatibleMappingError,
     InvalidIndexResponseError,
     SearchClient,
     validate_index_receipt,
@@ -157,10 +158,17 @@ async def prepare_target(client: AsyncElasticsearch, target: str, active: str, *
             raise RebuildError("Rebuild index creation was not acknowledged")
     response = await client.indices.get_mapping(index=target)
     actual = response.get(target, {}).get("mappings", {})
-    if (actual.get("_meta") != mapping["_meta"] or actual.get("dynamic") != "strict"
-            or actual.get("properties") != mapping["properties"]
-            or actual.get("_source", {}) not in ({}, {"enabled": True})):
+    if actual.get("_meta") != mapping["_meta"]:
         raise RebuildError("Rebuild target has an incompatible mapping or ownership")
+
+
+async def validate_target_compatibility(client: AsyncElasticsearch, target: str) -> None:
+    search = SearchClient(client, target)
+    try:
+        await search.validate_mapping()
+        await search.validate_pipelines()
+    except IncompatibleMappingError as error:
+        raise RebuildError("Rebuild target is incompatible with Content") from error
 
 
 async def rebuild(sessions: SessionFactory, client: AsyncElasticsearch, target: str,
@@ -168,7 +176,7 @@ async def rebuild(sessions: SessionFactory, client: AsyncElasticsearch, target: 
     if not 1 <= batch_size <= 100:
         raise ValueError("Batch size must be between 1 and 100")
     await prepare_target(client, target, active, create_only=create_only)
-    await SearchClient(client, target).validate_pipelines()
+    await validate_target_compatibility(client, target)
     cursor = None
     count = 0
     while True:
@@ -355,6 +363,7 @@ async def _run(target: str, batch_size: int, sample_page_id: UUID | None,
         verified = await validate_rebuild(sessions, client, target, sample_page_id, word, phrase)
         if rebuilt != verified:
             raise RebuildError("Rebuild count changed during validation")
+        await validate_target_compatibility(client, target)
         after_validation = await read_index_identity(client, target)
         if after_validation != before_validation:
             raise RebuildError("Rebuild index changed during validation")
