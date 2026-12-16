@@ -117,6 +117,33 @@ async def test_missing_object_fails_once_and_cannot_later_succeed(sessions, isol
             assert [x.routing_key for x in outputs] == ['page.failed']
 
 
+async def test_invalid_charset_declaration_completes_through_isolated_extraction(
+        sessions, isolated_search_index, storage_bucket):
+    from crawler_content.domain.isolated_extraction import extract_isolated
+
+    s3, bucket, _, _, _ = storage_bucket
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    persistence = ContentPersistence(sessions)
+    item = page_event().model_copy(update={'content_ref': uuid4().hex})
+    await s3.put_object(Bucket=bucket, Key=item.content_ref, Body=b'<meta charset="idna"><p>Hello</p>')
+
+    async def isolated(body, content_type, url):
+        return await extract_isolated(body, url, content_type, ExtractionLimits())
+
+    async with ObjectStorage(settings(storage_bucket)) as storage:
+        processor = ContentProcessor(persistence, storage, SearchProjection(persistence, search), isolated, 50)
+        assert await processor.process(item) == ProcessingResult.COMPLETED
+        assert await processor.process(item) == ProcessingResult.COMPLETED
+    async with sessions() as session:
+        page = await session.scalar(select(Page).where(Page.url_id == item.url_id))
+        outputs = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.payload['url_id'].astext == str(item.url_id)))).all()
+        assert page.processing_state == 'indexed' and page.text == 'Hello'
+        assert sorted(event.routing_key for event in outputs) == ['links.extracted', 'page.processed']
+
+
 async def test_duplicate_and_stale_inputs_have_ledger_entries(sessions):
     persistence = ContentPersistence(sessions)
     item = page_event()

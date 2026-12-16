@@ -4,7 +4,11 @@ import json
 import sys
 from dataclasses import asdict
 
-from crawler_content.domain.extraction import UnsupportedContentTypeError, extract_html
+from crawler_content.domain.extraction import (
+    ContentParsingError,
+    UnsupportedContentTypeError,
+    extract_html,
+)
 from crawler_content.domain.types import ExtractionLimits
 
 
@@ -20,6 +24,8 @@ def main() -> int:
         )
     except UnsupportedContentTypeError:
         return 2
+    except ContentParsingError:
+        return 3
     sys.stdout.buffer.write(json.dumps(asdict(page), ensure_ascii=True).encode())
     return 0
 

@@ -12,7 +12,10 @@ from elasticsearch import ApiError
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-from crawler_content.domain.extraction import UnsupportedContentTypeError
+from crawler_content.domain.extraction import (
+    ContentParsingError,
+    UnsupportedContentTypeError,
+)
 from crawler_content.domain.types import ProjectionToken
 from crawler_content.storage import (
     ObjectNotFoundError,
@@ -20,10 +23,6 @@ from crawler_content.storage import (
     StorageSizeError,
     StorageTimeoutError,
 )
-
-
-class ContentParsingError(Exception):
-    """The HTML parser could not process this document."""
 
 
 class ProjectionSuperseded(Exception):

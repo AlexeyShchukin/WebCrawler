@@ -22,6 +22,44 @@ async def test_isolated_extraction_preserves_results_and_errors():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body,content_type", [
+    (b'<meta charset="idna"><p>Hello</p>', "text/html"),
+    (b'<p>Hello</p>', "text/html; charset=idna"),
+])
+async def test_unsupported_charset_error_handler_falls_back_in_subprocess(body, content_type):
+    from crawler_content.domain.isolated_extraction import extract_isolated
+
+    page = await extract_isolated(body, "https://example.test/", content_type, ExtractionLimits())
+    assert page.text == "Hello"
+
+
+@pytest.mark.asyncio
+async def test_invalid_unicode_document_is_reported_as_parsing_failure():
+    from crawler_content.domain.isolated_extraction import extract_isolated
+    from crawler_content.failures import ContentParsingError
+
+    with pytest.raises(ContentParsingError):
+        await extract_isolated(b'<p>+2AA-</p>', "https://example.test/",
+                               "text/html; charset=utf-7", ExtractionLimits())
+
+
+@pytest.mark.asyncio
+async def test_unexpected_worker_exit_is_not_a_document_failure(monkeypatch):
+    from crawler_content.domain.isolated_extraction import extract_isolated
+    from crawler_content.failures import ContentParsingError
+
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def crash(*args, **kwargs):
+        return await real_spawn(sys.executable, "-c", "import sys; sys.exit(1)", **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", crash)
+    with pytest.raises(RuntimeError) as error:
+        await extract_isolated(b"data", "https://example.test/", "text/html", ExtractionLimits())
+    assert not isinstance(error.value, ContentParsingError)
+
+
+@pytest.mark.asyncio
 async def test_process_exits_after_cancelling_stuck_extraction():
     program = r'''
 import asyncio

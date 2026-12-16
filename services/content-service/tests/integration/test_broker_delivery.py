@@ -113,6 +113,53 @@ async def test_failed_page_redelivery_does_not_duplicate_failure_event(broker_ch
         assert count == 1
 
 
+async def test_parsing_failure_survives_failed_dlq_handoff_and_redelivery(broker_channel, sessions):
+    from sqlalchemy import func, select
+
+    from crawler_content.application.persistence import ContentPersistence
+    from crawler_content.application.processing import ContentProcessor
+    from crawler_content.domain.isolated_extraction import extract_isolated
+    from crawler_content.domain.types import ExtractionLimits
+    from crawler_content.models import OutboxEvent, Page, ProcessedEvent
+
+    from .test_persistence import page_event
+
+    event = page_event().model_copy(update={"content_type": "text/html; charset=utf-7"})
+    body = event.model_dump_json().encode()
+    storage = SimpleNamespace(read=AsyncMock(return_value=b"<p>+2AA-</p>"))
+
+    async def extract(raw, content_type, url):
+        return await extract_isolated(raw, url, content_type, ExtractionLimits())
+
+    processor = ContentProcessor(ContentPersistence(sessions), storage, AsyncMock(), extract, 50)
+    failed = SimpleNamespace(publish=AsyncMock(side_effect=ConnectionError()))
+    channel = broker_channel
+    inbox = await channel.declare_queue(exclusive=True, auto_delete=True)
+    await channel.default_exchange.publish(aio_pika.Message(body, message_id=str(event.event_id)), inbox.name)
+    first = await inbox.get(timeout=3)
+    await consumer_callback(processor, failed, concurrency=1, requeue_delay=0)(first)
+    second = await inbox.get(timeout=3)
+    assert second.redelivered and second.message_id == str(event.event_id) and second.body == body
+    exchange = await channel.declare_exchange("content-test-" + uuid4().hex, aio_pika.ExchangeType.TOPIC,
+                                              auto_delete=True)
+    dead = await channel.declare_queue(exclusive=True, auto_delete=True)
+    await dead.bind(exchange, routing_key=CONSUMER_NAME)
+    await consumer_callback(processor, exchange, concurrency=1, requeue_delay=0)(second)
+    delivery = await dead.get(timeout=3)
+    assert delivery.message_id == str(event.event_id) and delivery.body == body
+    await delivery.ack()
+    async with sessions() as session:
+        page = await session.scalar(select(Page).where(Page.url_id == event.url_id))
+        assert page.processing_state == "failed" and page.error_category == "parsing"
+        assert await session.scalar(select(func.count()).select_from(ProcessedEvent).where(
+            ProcessedEvent.event_id == event.event_id)) == 1
+        rows = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.payload["url_id"].astext == str(event.url_id)))).all()
+        assert len(rows) == 1 and rows[0].routing_key == "page.failed"
+        assert rows[0].payload["stage"] == "content" and rows[0].payload["category"] == "parsing"
+    storage.read.assert_awaited_once()
+
+
 @pytest_asyncio.fixture
 async def defined_content_topology(broker_channel):
     """Create exact repository topology only on an explicitly disposable broker."""

@@ -13,6 +13,46 @@ from botocore.config import Config
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 
 
+async def test_invalid_unicode_emits_content_failure_to_frontier():
+    if os.environ.get("CONTENT_E2E") != "1":
+        pytest.skip("Run through the isolated Content acceptance runner")
+    case = uuid4().hex
+    origin = f"http://93.184.217.3:8080/graph/{case}/invalid-unicode"
+    frontier = os.environ["CONTENT_E2E_FRONTIER_URL"]
+    frontier_db = await asyncpg.connect(host="127.0.0.1", port=25439, user="content_e2e_admin",
+                                        password="content-e2e-admin-only", database="frontier_db")
+    content_db = await asyncpg.connect(host="127.0.0.1", port=25439, user="content_e2e_admin",
+                                       password="content-e2e-admin-only", database="content_db")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            created = await client.post(f"{frontier}/internal/crawls", json={"seed_urls": [origin]})
+            assert created.status_code == 201
+            crawl_id = UUID(created.json()["crawl_id"])
+            async with asyncio.timeout(90):
+                while True:
+                    row = await frontier_db.fetchrow(
+                        "SELECT status, last_error_category FROM crawl_urls WHERE crawl_id=$1", crawl_id)
+                    if row and row["status"] == "failed":
+                        break
+                    await asyncio.sleep(.2)
+            assert row["last_error_category"] == "parsing"
+            page = await content_db.fetchrow(
+                "SELECT processing_state, error_category FROM pages WHERE crawl_id=$1", crawl_id)
+            assert dict(page) == {"processing_state": "failed", "error_category": "parsing"}
+            ledger = await content_db.fetchval(
+                "SELECT count(*) FROM processed_events WHERE received_event->>'crawl_id'=$1", str(crawl_id))
+            events = await content_db.fetch(
+                "SELECT event_id, routing_key, payload, published_at FROM outbox_events WHERE payload->>'crawl_id'=$1",
+                str(crawl_id))
+            assert ledger == 1 and len(events) == 1
+            assert events[0]["routing_key"] == "page.failed" and events[0]["published_at"] is not None
+            assert await frontier_db.fetchval("SELECT count(*) FROM processed_events WHERE event_id=$1",
+                                              events[0]["event_id"]) == 1
+    finally:
+        await content_db.close()
+        await frontier_db.close()
+
+
 async def test_frontier_fetcher_content_graph_and_search():
     if os.environ.get("CONTENT_E2E") != "1":
         pytest.skip("Run through the isolated Content acceptance runner")

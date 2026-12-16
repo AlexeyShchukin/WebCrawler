@@ -17,9 +17,11 @@ async def graph(request: web.Request) -> web.Response:
     counts = request.app[COUNTS][case]
     if node == "observations":
         return web.json_response(dict(counts))
-    if node not in {"start", "root", "child"}:
+    if node not in {"start", "root", "child", "invalid-unicode"}:
         raise web.HTTPNotFound()
     counts[node] += 1
+    if node == "invalid-unicode":
+        return web.Response(body=b'<meta charset="utf-7"><p>+2AA-</p>', content_type="text/html")
     if node == "start":
         raise web.HTTPFound(location=f"/graph/{case}/root")
     links = ('<a href="start">self</a><a href="child">child</a>'

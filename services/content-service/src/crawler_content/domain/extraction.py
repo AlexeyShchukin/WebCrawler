@@ -22,6 +22,7 @@ _XML_ENCODING = re.compile(
     re.IGNORECASE
 )
 _META = re.compile(rb"<meta\b[^>]*>", re.IGNORECASE)
+_INVALID_UNICODE = re.compile(r"[\ud800-\udfff]")
 _HIDDEN_STYLE = re.compile(
     r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)",
     re.IGNORECASE
@@ -36,6 +37,10 @@ _BLOCKS = frozenset({
 
 class UnsupportedContentTypeError(ValueError):
     """The document is not one of Fetcher's supported HTML media types."""
+
+
+class ContentParsingError(Exception):
+    """The decoded document cannot be represented as valid Unicode."""
 
 
 def _decode(body: bytes, content_type: str) -> str:
@@ -59,7 +64,7 @@ def _decode(body: bytes, content_type: str) -> str:
             charset = match.group(1).decode("ascii")
     try:
         return body.decode(charset or "utf-8", errors="replace")
-    except (LookupError, TypeError):
+    except (LookupError, TypeError, UnicodeError):
         return body.decode("utf-8", errors="replace")
 
 
@@ -177,6 +182,8 @@ def extract_html(
     # Preserve invalid NULs as a control character in attributes until URL
     # validation; stripping them first could turn an invalid URL into a valid one.
     html = _decode(body, content_type).replace("\x00", "\x01")
+    if _INVALID_UNICODE.search(html):
+        raise ContentParsingError("Decoded content contains invalid Unicode")
     tree = LexborHTMLParser(html)
     title_node = tree.css_first("title")
     title, title_truncated = _visible_text(title_node, limits.max_title_chars)

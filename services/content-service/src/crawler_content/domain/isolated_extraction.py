@@ -5,7 +5,10 @@ import json
 import sys
 from dataclasses import asdict
 
-from crawler_content.domain.extraction import UnsupportedContentTypeError
+from crawler_content.domain.extraction import (
+    ContentParsingError,
+    UnsupportedContentTypeError,
+)
 from crawler_content.domain.types import ExtractedPage, ExtractionLimits
 
 
@@ -48,6 +51,8 @@ async def extract_isolated(
         output, _ = await process.communicate(header + body)
         if process.returncode == 2:
             raise UnsupportedContentTypeError("Unsupported content type")
+        if process.returncode == 3:
+            raise ContentParsingError("Content could not be parsed")
         if process.returncode != 0:
             raise RuntimeError("HTML extraction worker failed")
         values = json.loads(output)
