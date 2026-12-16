@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from aio_pika import DeliveryMode, Message
 from aio_pika.abc import AbstractExchange
+from aio_pika.exceptions import PublishError
 from pamqp.commands import Basic
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -83,4 +84,13 @@ class OutboxPublisher:
         return False
 
     async def run(self, stop_event: asyncio.Event, poll_interval_seconds: float) -> None:
-        await run_worker(self.publish_pending_once, stop_event, poll_interval_seconds, self.health)
+        async def publish_ready() -> bool:
+            try:
+                return await self.publish_pending_once()
+            except PublishError as error:
+                delivery = error.message.delivery
+                if isinstance(delivery, Basic.Return) and delivery.reply_code == 312:
+                    return True
+                raise
+
+        await run_worker(publish_ready, stop_event, poll_interval_seconds, self.health)
