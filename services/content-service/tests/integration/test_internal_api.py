@@ -218,3 +218,14 @@ async def test_corrupt_elasticsearch_source_returns_sanitized_500(isolated_searc
     assert response.json() == {"detail": "Search unavailable"}
     assert "secret" not in response.text and "title" not in response.text
 
+
+async def test_missing_search_index_returns_sanitized_503(isolated_search_index):
+    from crawler_content.search.client import SearchClient
+
+    client, _ = isolated_search_index
+    app = create_app(search_client=SearchClient(client, "content-missing-" + uuid4().hex))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.get("/internal/search", params={"q": "word"})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Search unavailable"}
+

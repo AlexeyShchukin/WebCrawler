@@ -10,7 +10,8 @@ from crawler_content.search.client import SearchClient
 
 
 def response(page_id, crawl_id):
-    return {"hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{
+    return {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+            "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{
         "_score": 1.5,
         "_source": {"page_id": str(page_id), "crawl_id": str(crawl_id),
                     "url": "https://example.test/", "title": "Title", "text": "secret source"},
@@ -48,7 +49,8 @@ def test_empty_quoted_phrase_is_invalid():
 @pytest.mark.asyncio
 async def test_search_empty_result_and_transport_failure():
     transport = AsyncMock()
-    transport.search.return_value = {"hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}}
+    transport.search.return_value = {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+                                     "hits": {"total": {"value": 0, "relation": "eq"}, "hits": []}}
     result = await SearchClient(transport, "pages").search(SearchQuery(q="none"))
     assert (result.items, result.total) == ([], 0)
     transport.search.side_effect = TimeoutError()

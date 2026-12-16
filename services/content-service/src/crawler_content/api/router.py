@@ -4,13 +4,17 @@ from typing import Annotated
 from uuid import UUID
 
 from elastic_transport import TransportError
+from elasticsearch import ApiError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crawler_content.application.queries import ContentQueries
 from crawler_content.schemas import PageResponse, SearchQuery, SearchResponse
-from crawler_content.search.client import InvalidSearchDocumentError
+from crawler_content.search.client import (
+    IncompleteSearchError,
+    InvalidSearchDocumentError,
+)
 
 router = APIRouter()
 
@@ -43,5 +47,8 @@ async def search_pages(query: Annotated[SearchQuery, Query()], request: Request)
         return await search.search(query)
     except InvalidSearchDocumentError as error:
         raise HTTPException(status_code=500, detail="Search unavailable") from error
-    except (TransportError, OSError, TimeoutError) as error:
+    except ApiError as error:
+        status = 503 if error.status_code in {404, 408, 429, 500, 502, 503, 504} else 500
+        raise HTTPException(status_code=status, detail="Search unavailable") from error
+    except (IncompleteSearchError, TransportError, OSError, TimeoutError) as error:
         raise HTTPException(status_code=503, detail="Search unavailable") from error

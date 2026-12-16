@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from elasticsearch import ApiError, AsyncElasticsearch
+from pydantic import ValidationError
 
 from crawler_content.failures import (
     FailureDecision,
@@ -28,7 +29,11 @@ class IncompatibleMappingError(RuntimeError):
 
 
 class InvalidSearchDocumentError(RuntimeError):
-    """A search hit is missing fields required by the Content projection."""
+    """A search response or document violates the Content projection contract."""
+
+
+class IncompleteSearchError(RuntimeError):
+    """Elasticsearch did not return a complete search result."""
 
 
 class InvalidIndexResponseError(RuntimeError):
@@ -85,8 +90,24 @@ class SearchClient:
             allow_partial_search_results=False,
             source_includes=["page_id", "crawl_id", "url", "title"],
         )
-        hits = result["hits"]
+        result = getattr(result, "body", result)
         try:
+            if not isinstance(result, Mapping):
+                raise InvalidSearchDocumentError("Search response is invalid")
+            timed_out, shards, hits = result["timed_out"], result["_shards"], result["hits"]
+            if not isinstance(shards, Mapping) or not isinstance(hits, Mapping) or type(timed_out) is not bool:
+                raise InvalidSearchDocumentError("Search response is invalid")
+            total_shards, successful, failed = shards["total"], shards["successful"], shards["failed"]
+            if any(type(value) is not int or value < 0 for value in (total_shards, successful, failed)):
+                raise InvalidSearchDocumentError("Search shard response is invalid")
+            total, raw_hits = hits["total"], hits["hits"]
+            if (not isinstance(total, Mapping) or type(total.get("value")) is not int
+                    or total["value"] < 0 or not isinstance(raw_hits, list)):
+                raise InvalidSearchDocumentError("Search hits response is invalid")
+            if total.get("relation") not in ("eq", "gte") or total_shards < 1:
+                raise InvalidSearchDocumentError("Search hits response is invalid")
+            if timed_out or failed or successful != total_shards or total.get("relation") != "eq":
+                raise IncompleteSearchError("Search response is incomplete")
             items = [SearchItem(
                 page_id=hit["_source"]["page_id"],
                 crawl_id=hit["_source"]["crawl_id"],
@@ -94,15 +115,10 @@ class SearchClient:
                 title=hit["_source"]["title"],
                 score=hit["_score"]
             )
-                     for hit in hits["hits"]]
-        except KeyError as error:
-            raise InvalidSearchDocumentError("Search document is missing required fields") from error
-        return SearchResponse(
-            items=items,
-            total=hits["total"]["value"],
-            limit=query.limit,
-            offset=query.offset
-        )
+                     for hit in raw_hits]
+            return SearchResponse(items=items, total=total["value"], limit=query.limit, offset=query.offset)
+        except (KeyError, TypeError, ValidationError) as error:
+            raise InvalidSearchDocumentError("Search response or document is invalid") from error
 
     async def index_document(
             self,

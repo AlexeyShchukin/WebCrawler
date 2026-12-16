@@ -89,12 +89,55 @@ async def test_missing_search_document_fields_returns_sanitized_500(missing):
     else:
         del hit["_source"][missing]
     transport = AsyncMock()
-    transport.search.return_value = {"hits": {"total": {"value": 1}, "hits": [hit]}}
+    transport.search.return_value = {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+                                     "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}}
     async with client(search=SearchClient(transport, "private-index")) as http:
         result = await http.get("/internal/search", params={"q": "word"})
     assert result.status_code == 500
     assert result.json() == {"detail": "Search unavailable"}
     assert "secret" not in result.text and "private" not in result.text and missing not in result.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [(400, 500), (404, 503), (408, 503), (429, 503), (500, 503),
+                                            (502, 503), (503, 503), (504, 503)])
+async def test_search_backend_api_errors_are_sanitized(status, expected):
+    from elastic_transport import ApiResponseMeta, HttpHeaders, NodeConfig
+    from elasticsearch import ApiError
+
+    error = ApiError("private", ApiResponseMeta(status, "1.1", HttpHeaders(), 0.0,
+                                               NodeConfig("http", "localhost", 9200)), {"error": "secret"})
+    async with client(search=SimpleNamespace(search=AsyncMock(side_effect=error))) as http:
+        response = await http.get("/internal/search", params={"q": "word"})
+    assert response.status_code == expected and response.json() == {"detail": "Search unavailable"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["timeout", "failed", "partial", "inexact", "null_source", "invalid_uuid",
+                                  "invalid_score", "missing_hits", "list_source", "missing_relation"])
+async def test_search_rejects_incomplete_or_corrupt_responses(case):
+    from crawler_content.search.client import SearchClient
+
+    hit = {"_score": 1.0, "_source": {"page_id": str(uuid4()), "crawl_id": str(uuid4()),
+                                      "url": "https://secret.example/", "title": "private"}}
+    payload = {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+               "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]}}
+    if case == "timeout": payload["timed_out"] = True
+    if case == "failed": payload["_shards"]["failed"] = 1
+    if case == "partial": payload["_shards"]["successful"] = 0
+    if case == "inexact": payload["hits"]["total"]["relation"] = "gte"
+    if case == "null_source": hit["_source"] = None
+    if case == "list_source": hit["_source"] = []
+    if case == "invalid_uuid": hit["_source"]["page_id"] = "invalid"
+    if case == "invalid_score": hit["_score"] = float("nan")
+    if case == "missing_hits": del payload["hits"]
+    if case == "missing_relation": del payload["hits"]["total"]["relation"]
+    transport = AsyncMock()
+    transport.search.return_value = payload
+    async with client(search=SearchClient(transport, "private-index")) as http:
+        response = await http.get("/internal/search", params={"q": "word"})
+    assert response.status_code == (503 if case in {"timeout", "failed", "partial", "inexact"} else 500)
+    assert response.json() == {"detail": "Search unavailable"}
 
 
 @pytest.mark.asyncio
