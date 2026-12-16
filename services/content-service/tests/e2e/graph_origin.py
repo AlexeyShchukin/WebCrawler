@@ -17,11 +17,15 @@ async def graph(request: web.Request) -> web.Response:
     counts = request.app[COUNTS][case]
     if node == "observations":
         return web.json_response(dict(counts))
-    if node not in {"start", "root", "child", "invalid-unicode"}:
+    if node not in {"start", "root", "child", "invalid-unicode", "cyrillic"}:
         raise web.HTTPNotFound()
     counts[node] += 1
     if node == "invalid-unicode":
         return web.Response(body=b'<meta charset="utf-7"><p>+2AA-</p>', content_type="text/html")
+    if node == "cyrillic":
+        document = '<title>Привет</title><p>Привет мир</p><a href="cyrillic">self</a>'
+        return web.Response(body=document.encode("windows-1251"),
+                            headers={"Content-Type": "text/html; charset=WINDOWS-1251"})
     if node == "start":
         raise web.HTTPFound(location=f"/graph/{case}/root")
     links = ('<a href="start">self</a><a href="child">child</a>'

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -233,6 +234,10 @@ async def _fetch_html(
                 )
             if content_type not in {"text/html", "application/xhtml+xml"}:
                 raise NetworkFailure("unsupported_mime")
+
+            charset = response.charset
+            if isinstance(charset, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", charset, flags=re.ASCII):
+                content_type = f"{content_type}; charset={charset.lower()}"
 
             chunks: list[bytes] = []
             body_size = 0
