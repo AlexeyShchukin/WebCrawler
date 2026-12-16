@@ -30,4 +30,4 @@ COPY --from=builder --chown=crawler:crawler /app/services/content-service/alembi
 
 USER crawler
 
-CMD ["uvicorn", "crawler_content.app:create_managed_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "crawler_content.app:create_managed_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

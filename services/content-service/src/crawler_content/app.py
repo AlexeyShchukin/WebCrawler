@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crawler_content.api.router import router
@@ -93,7 +94,14 @@ async def _bounded_shutdown(tasks: set[asyncio.Task], timeout: float) -> None:
 
 @asynccontextmanager
 async def _managed_lifespan(app: FastAPI) -> AsyncIterator[None]:
-    settings = app.state.managed_settings or ManagedContentSettings()
+    try:
+        settings = app.state.managed_settings or ManagedContentSettings()
+    except ValidationError as error:
+        fields = sorted({str(item["loc"][0]) for item in error.errors() if item["loc"]})
+        allowed = ManagedContentSettings.model_fields
+        safe_fields = [field for field in fields if field in allowed]
+        suffix = ", ".join(safe_fields) if safe_fields else "configuration"
+        raise RuntimeError(f"Invalid Content settings: {suffix}") from None
     app.state.managed_settings = settings
     app.state.ready = False
     stack = AsyncExitStack()

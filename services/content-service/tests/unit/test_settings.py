@@ -41,6 +41,15 @@ def test_missing_settings():
     with pytest.raises(ValidationError):
         ContentSettings()
 
+
+def test_invalid_settings_do_not_expose_input_values():
+    marker = "audit-sensitive-marker"
+    with pytest.raises(ValidationError) as error:
+        ContentSettings(database_url=f"invalid://{marker}", rabbitmq_url=f"amqp://{marker}",
+                        elasticsearch_url="http://localhost:9200", object_storage_endpoint="http://localhost:9000",
+                        object_storage_access_key=marker, object_storage_secret_key=marker, object_storage_bucket="")
+    assert marker not in str(error.value)
+
 @pytest.mark.parametrize("value", [1, 1000])
 def test_keyword_limit_accepts_boundaries(value):
     assert base(content_max_keywords=value).content_max_keywords == value

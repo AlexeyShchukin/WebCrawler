@@ -9,7 +9,7 @@ from sqlalchemy import URL
 
 
 class ContentSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=None, extra="ignore")
+    model_config = SettingsConfigDict(env_file=None, extra="ignore", hide_input_in_errors=True)
 
     database_url: str = Field(repr=False, exclude=True)
     rabbitmq_url: str = Field(repr=False, exclude=True)
