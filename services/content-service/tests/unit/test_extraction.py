@@ -78,6 +78,22 @@ def test_nul_in_canonical_is_not_erased_into_a_valid_url():
     assert page.canonical_url is None
 
 
+@pytest.mark.parametrize("length,accepted", [(16384, True), (16385, False)])
+def test_canonical_length_after_url_normalization(length, accepted):
+    base = "https://example.test/"
+    hint = "/" + "é" * 2700 + "a" * (length - len(base) - 2700 * 6)
+    page = extract(f'<link rel="canonical" href="{hint}">'.encode())
+    assert (page.canonical_url is not None) is accepted
+    if accepted:
+        assert len(page.canonical_url) == length
+
+
+def test_oversized_normalized_canonical_skips_to_next_hint():
+    page = extract(('<link rel="canonical" href="/' + 'é' * 3000 + '">'
+                    '<link rel="canonical" href="/valid">').encode())
+    assert page.canonical_url == "https://example.test/valid"
+
+
 def test_resolves_links_against_final_url_and_retains_self_cycles():
     page = extract(b'<base href="https://attacker.test/"><body>'
                    b'<a href="../next">one</a><a href="//other.test/a">two</a>'

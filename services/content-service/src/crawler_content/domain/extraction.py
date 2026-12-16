@@ -81,7 +81,10 @@ def _canonical(tree: LexborHTMLParser, final_url: str) -> str | None:
             parsed = urlsplit(resolved)
             if len(resolved) > 16384 or parsed.username is not None or parsed.password is not None:
                 continue
-            return str(_HTTP_URL.validate_python(resolved))
+            canonical = str(_HTTP_URL.validate_python(resolved))
+            if len(canonical) > 16384:
+                continue
+            return canonical
         except (ValueError, ValidationError):
             continue
     return None

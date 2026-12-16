@@ -41,6 +41,62 @@ async def test_indexed_page_details_order_keywords_and_do_not_require_elasticsea
         search.search.assert_awaited_once()
 
 
+async def test_oversized_normalized_canonical_does_not_break_indexed_page(sessions, isolated_search_index):
+    from crawler_content.application.processing import (
+        ContentProcessor,
+        ProcessingResult,
+    )
+    from crawler_content.domain.isolated_extraction import extract_isolated
+    from crawler_content.domain.types import ExtractionLimits
+    from crawler_content.search.client import SearchClient
+    from crawler_content.search.projection import SearchProjection
+
+    client, index = isolated_search_index
+    search = SearchClient(client, index)
+    await search.ensure_index()
+    persistence = ContentPersistence(sessions)
+    event = page_event()
+    html = ('<link rel="canonical" href="/' + 'é' * 3000 + '"><p>searchable text</p>').encode()
+    storage = SimpleNamespace(read=AsyncMock(return_value=html))
+
+    async def extract(body, content_type, url):
+        return await extract_isolated(body, url, content_type, ExtractionLimits())
+
+    processor = ContentProcessor(persistence, storage, SearchProjection(persistence, search), extract, 50)
+    assert await processor.process(event) == ProcessingResult.COMPLETED
+    page = await persistence.load(event)
+    assert page.canonical_url is None
+    app = create_app(session_factory=sessions)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.get(f"/internal/pages/{page.page_id}")
+    assert response.status_code == 200
+    assert response.json()["canonical_url"] is None
+    assert response.json()["url"] == str(event.final_url)
+
+
+@pytest.mark.parametrize("length", [16384, 16385])
+async def test_existing_canonical_length_does_not_modify_database(sessions, length):
+    from dataclasses import replace
+
+    from sqlalchemy import select
+
+    from crawler_content.models import Page
+
+    event = page_event()
+    canonical = "https://example.test/" + "a" * (length - len("https://example.test/"))
+    persistence = ContentPersistence(sessions)
+    page = await persistence.prepare(event, replace(extracted(), canonical_url=canonical), ())
+    await persistence.complete(page.page_id, event.fetch_attempt, projection_version=page.projection_version)
+    app = create_app(session_factory=sessions)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                                 base_url="http://test") as client:
+        response = await client.get(f"/internal/pages/{page.page_id}")
+    assert response.status_code == 200
+    assert response.json()["canonical_url"] == (canonical if length == 16384 else None)
+    async with sessions() as session:
+        assert await session.scalar(select(Page.canonical_url).where(Page.id == page.page_id)) == canonical
+
+
 async def test_pending_failed_and_missing_pages_return_404(sessions):
     persistence = ContentPersistence(sessions)
     pending_event, failed_event = page_event(), page_event()

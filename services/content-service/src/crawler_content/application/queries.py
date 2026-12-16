@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from crawler_content.models import Keyword, Page, PageKeyword
-from crawler_content.schemas import KeywordItem, PageResponse
+from crawler_content.schemas import _CANONICAL_URL_MAX_CHARS, KeywordItem, PageResponse
 
 
 class ContentQueries:
@@ -39,7 +39,8 @@ class ContentQueries:
             page_id=first.id,
             crawl_id=first.crawl_id,
             url=first.url,
-            canonical_url=first.canonical_url,
+            canonical_url=(first.canonical_url if first.canonical_url is None
+                           or len(first.canonical_url) <= _CANONICAL_URL_MAX_CHARS else None),
             title=first.title,
             http_status=first.http_status,
             content_type=first.content_type,
