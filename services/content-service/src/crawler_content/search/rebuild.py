@@ -339,7 +339,9 @@ async def _run(target: str, batch_size: int, sample_page_id: UUID | None,
     endpoint = os.environ.get("ELASTICSEARCH_URL")
     if not endpoint:
         raise RebuildError("ELASTICSEARCH_URL is required")
-    active = os.environ.get("ELASTICSEARCH_INDEX", "crawler-pages-v1")
+    active = os.environ.get("ELASTICSEARCH_INDEX")
+    if not active or active != active.strip():
+        raise RebuildError("An explicit active index is required")
     try:
         database_url = database_url_from_environment()
     except RuntimeError as error:

@@ -272,6 +272,53 @@ async def test_rebuild_paginates_and_can_repeat(rebuild_sessions, monkeypatch):
         await client.close()
 
 
+async def test_rebuild_requires_active_name_to_protect_existing_index(rebuild_sessions, monkeypatch):
+    from sqlalchemy import select
+
+    from crawler_content.models import Page
+
+    sessions = rebuild_sessions
+    client = AsyncElasticsearch(os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))
+    active, fresh = "content-test-" + uuid4().hex, "content-test-" + uuid4().hex
+    try:
+        persistence = ContentPersistence(sessions)
+        event = PageFetchedEvent(crawl_id=uuid4(), url_id=uuid4(), fetch_attempt=1,
+                                 final_url="https://example.test/", http_status=200,
+                                 content_type="text/html", content_ref="object")
+        page = await persistence.prepare(event, ExtractedPage(
+            title="original", text="searchable body", canonical_url=None, links=(),
+            title_truncated=False, text_truncated=False, links_truncated=False), ())
+        await persistence.complete(page.page_id, page.fetch_attempt, projection_version=page.projection_version)
+        assert await rebuild(sessions, client, active, "absent-active", create_only=True) == 1
+        await client.indices.refresh(index=active)
+        identity = (await client.indices.get_settings(index=active, flat_settings=True))[active]["settings"]["index.uuid"]
+        before = (await client.get(index=active, id=str(page.page_id))).body
+        count = (await client.count(index=active))["count"]
+        async with persistence.maintenance([page.page_id]) as session:
+            row = await session.scalar(select(Page).where(Page.id == page.page_id))
+            row.title = "corrected"
+        monkeypatch.setenv("DATABASE_URL", sessions.kw["bind"].url.render_as_string(hide_password=False))
+        monkeypatch.setenv("ELASTICSEARCH_URL", os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))
+        for configured in (None, active):
+            if configured is None:
+                monkeypatch.delenv("ELASTICSEARCH_INDEX", raising=False)
+            else:
+                monkeypatch.setenv("ELASTICSEARCH_INDEX", configured)
+            with pytest.raises((RebuildError, ValueError)):
+                await _run(active, 100, page.page_id, "searchable", "searchable body")
+            assert (await client.indices.get_settings(index=active, flat_settings=True))[active]["settings"]["index.uuid"] == identity
+            assert (await client.get(index=active, id=str(page.page_id))).body == before
+            assert (await client.count(index=active))["count"] == count
+        monkeypatch.setenv("ELASTICSEARCH_INDEX", "absent-active")
+        result = await _run(fresh, 100, page.page_id, "searchable", "searchable body", create_only=True)
+        assert result.count == 1
+        assert (await client.get(index=fresh, id=str(page.page_id)))["_source"]["title"] == "corrected"
+    finally:
+        for name in (active, fresh):
+            await client.options(ignore_status=404).indices.delete(index=name)
+        await client.close()
+
+
 async def test_existing_unowned_target_rejected(isolated_database):
     engine = create_async_engine(isolated_database)
     client = AsyncElasticsearch(os.environ.get("CONTENT_TEST_ELASTICSEARCH_URL", "http://127.0.0.1:9200"))

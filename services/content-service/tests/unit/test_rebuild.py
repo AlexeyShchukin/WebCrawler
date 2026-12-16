@@ -111,6 +111,45 @@ def test_migration_flag_is_passed_to_runner(monkeypatch, capsys):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("active", [None, "", "  ", " active", "active "])
+@pytest.mark.parametrize("create_only", [False, True])
+async def test_rebuild_requires_explicit_active_index_before_opening_resources(monkeypatch, active, create_only):
+    from crawler_content.search import rebuild as module
+
+    monkeypatch.setenv("ELASTICSEARCH_URL", "http://localhost:9200")
+    if active is None:
+        monkeypatch.delenv("ELASTICSEARCH_INDEX", raising=False)
+    else:
+        monkeypatch.setenv("ELASTICSEARCH_INDEX", active)
+    engine, client = MagicMock(), MagicMock()
+    monkeypatch.setattr(module, "create_async_engine", engine)
+    monkeypatch.setattr(module, "AsyncElasticsearch", client)
+    with pytest.raises(RebuildError, match="active index"):
+        await module._run("target", 100, None, None, None, create_only=create_only)
+    engine.assert_not_called()
+    client.assert_not_called()
+
+
+@pytest.mark.parametrize("flag", [[], ["--migration"]])
+def test_command_fails_without_active_index_before_opening_resources(monkeypatch, capsys, flag):
+    import sys
+
+    from crawler_content.search import rebuild as module
+
+    monkeypatch.setenv("ELASTICSEARCH_URL", "http://localhost:9200")
+    monkeypatch.delenv("ELASTICSEARCH_INDEX", raising=False)
+    monkeypatch.setattr(sys, "argv", ["rebuild", "--target-index", "target", *flag])
+    engine, client = MagicMock(), MagicMock()
+    monkeypatch.setattr(module, "create_async_engine", engine)
+    monkeypatch.setattr(module, "AsyncElasticsearch", client)
+    assert module.main() == 1
+    output = capsys.readouterr()
+    assert "Rebuild failed" in output.err and "Validated index" not in output.out
+    engine.assert_not_called()
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_bulk_retries_only_transient_items(monkeypatch):
     first, second = action(), action()
     transport = AsyncMock()
