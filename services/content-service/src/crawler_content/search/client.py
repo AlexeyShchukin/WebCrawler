@@ -59,9 +59,10 @@ class SearchDocumentRejected(Exception):
 class SearchClient:
     """Operate on one configured index using an injected async client."""
 
-    def __init__(self, client: AsyncElasticsearch, index: str) -> None:
+    def __init__(self, client: AsyncElasticsearch, index: str, *, expected_uuid: str | None = None) -> None:
         self._client = client
         self._index = index
+        self._expected_uuid = expected_uuid
 
     async def close(self) -> None:
         """Release the underlying client's network resources."""
@@ -137,16 +138,24 @@ class SearchClient:
                 version_type="external",
             )
         except ApiError as error:
+            if self._expected_uuid is not None:
+                await self.validate_pipelines()
             decision = classify_failure(error)
             if decision.disposition == FailureDisposition.FINAL:
                 raise SearchDocumentRejected(decision) from error
             raise
+        if self._expected_uuid is not None:
+            await self.validate_pipelines()
         receipt = getattr(response, "body", response)
         validate_index_receipt(receipt, self._index, str(page_id), projection_version)
 
     async def get_document(self, page_id: UUID) -> Mapping[str, object]:
         """Read the current indexed document for external-version conflict verification."""
+        if self._expected_uuid is not None:
+            await self.validate_pipelines()
         response = await self._client.get(index=self._index, id=str(page_id), realtime=True)
+        if self._expected_uuid is not None:
+            await self.validate_pipelines()
         document = getattr(response, "body", response)
         if (not isinstance(document, Mapping) or document.get("_index") != self._index
                 or document.get("_id") != str(page_id) or type(document.get("_version")) is not int
@@ -258,6 +267,8 @@ class SearchClient:
         defaults = index_info.get("defaults", {})
         if not isinstance(settings, Mapping) or not isinstance(defaults, Mapping):
             raise IncompatibleMappingError("Search index settings are invalid")
+        if self._expected_uuid is not None and settings.get("index.uuid") != self._expected_uuid:
+            raise IncompatibleMappingError("Search index identity does not match")
         for key in ("index.default_pipeline", "index.final_pipeline"):
             if settings.get(key, defaults.get(key, "_none")) != "_none":
                 raise IncompatibleMappingError("Search index ingest pipeline is incompatible")
@@ -308,7 +319,9 @@ async def open_search_client(settings: ContentSettings) -> AsyncIterator[SearchC
         max_retries=0,
         retry_on_timeout=False,
     )
-    search = SearchClient(transport, settings.elasticsearch_index)
+    search = SearchClient(transport, settings.elasticsearch_index, expected_uuid=(
+        settings.elasticsearch_index_uuid if isinstance(settings, ManagedContentSettings) else None
+    ))
     try:
         if isinstance(settings, ManagedContentSettings):
             await search.validate_deployment_index(settings.elasticsearch_index_uuid)

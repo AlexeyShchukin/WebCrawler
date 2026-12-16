@@ -24,6 +24,49 @@ def api_error(status, error_type):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before,after", [("wrong", "wrong"), ("expected", "wrong")])
+async def test_managed_index_write_fails_closed_on_uuid_change(before, after):
+    client = MagicMock()
+    client.indices.get_settings = AsyncMock(side_effect=[
+        {"pages": {"settings": {"index.uuid": before}}},
+        {"pages": {"settings": {"index.uuid": after}}},
+    ])
+    page_id = uuid4()
+    client.index = AsyncMock(return_value={"_index": "pages", "_id": str(page_id), "_version": 1,
+                                           "result": "created"})
+    with pytest.raises(IncompatibleMappingError):
+        await SearchClient(client, "pages", expected_uuid="expected").index_document(page_id, 1, {})
+    assert client.index.await_count == (0 if before == "wrong" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type,status", [("document_parsing_exception", 400),
+                                                ("version_conflict_engine_exception", 409)])
+async def test_managed_write_rechecks_uuid_before_accepting_error(error_type, status):
+    client = MagicMock()
+    client.indices.get_settings = AsyncMock(side_effect=[
+        {"pages": {"settings": {"index.uuid": "expected"}}},
+        {"pages": {"settings": {"index.uuid": "replacement"}}},
+    ])
+    client.index = AsyncMock(side_effect=api_error(status, error_type))
+    with pytest.raises(IncompatibleMappingError):
+        await SearchClient(client, "pages", expected_uuid="expected").index_document(uuid4(), 1, {})
+
+
+@pytest.mark.asyncio
+async def test_managed_conflict_read_rechecks_uuid_after_get():
+    client = MagicMock()
+    client.indices.get_settings = AsyncMock(side_effect=[
+        {"pages": {"settings": {"index.uuid": "expected"}}},
+        {"pages": {"settings": {"index.uuid": "replacement"}}},
+    ])
+    page_id = uuid4()
+    client.get = AsyncMock(return_value={"_index": "pages", "_id": str(page_id), "_version": 1, "_source": {}})
+    with pytest.raises(IncompatibleMappingError):
+        await SearchClient(client, "pages", expected_uuid="expected").get_document(page_id)
+
+
+@pytest.mark.asyncio
 async def test_index_document_uses_projection_version_and_validates_response():
     client = MagicMock()
     client.indices.get_settings = AsyncMock(return_value={"pages": {"settings": {}, "defaults": {"index.max_result_window": "10000"}}})

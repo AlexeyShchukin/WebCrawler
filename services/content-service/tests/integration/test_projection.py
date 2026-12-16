@@ -21,6 +21,7 @@ from crawler_content.failures import (
 )
 from crawler_content.models import OutboxEvent, Page, ProcessedEvent
 from crawler_content.search.client import (
+    IncompatibleMappingError,
     InvalidIndexResponseError,
     SearchClient,
     SearchDocumentRejected,
@@ -33,6 +34,73 @@ from .test_persistence import extracted, page_event
 sessions = test_persistence.sessions
 isolated_search_index = test_search_client.isolated_search_index
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+async def test_replaced_index_blocks_managed_projection_until_verified_recovery(sessions, isolated_search_index):
+    client, index = isolated_search_index
+    await SearchClient(client, index).ensure_index()
+    original_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    persistence = ContentPersistence(sessions)
+    event = page_event()
+    page = await persistence.prepare(event, extracted(), ())
+    managed = SearchClient(client, index, expected_uuid=original_uuid)
+    await client.indices.delete(index=index)
+    await SearchClient(client, index).ensure_index()
+    replacement_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    assert replacement_uuid != original_uuid
+    with pytest.raises(IncompatibleMappingError):
+        await SearchProjection(persistence, managed).upsert(page)
+    assert not await client.exists(index=index, id=str(page.page_id))
+    assert (await persistence.load(event)).state == "indexing_pending"
+    async with sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(ProcessedEvent).where(
+            ProcessedEvent.event_id == event.event_id)) == 1
+        assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.payload["url_id"].astext == str(event.url_id))) == 0
+    token = await SearchProjection(persistence, SearchClient(client, index, expected_uuid=replacement_uuid)).upsert(page)
+    assert await persistence.complete(token.page_id, token.fetch_attempt,
+                                      projection_version=token.projection_version) == "indexed"
+    async with sessions() as session:
+        routes = (await session.scalars(select(OutboxEvent.routing_key).where(
+            OutboxEvent.payload["url_id"].astext == str(event.url_id)))).all()
+        assert sorted(routes) == ["links.extracted", "page.processed"]
+
+
+async def test_index_replacement_after_write_blocks_settlement(sessions, isolated_search_index, monkeypatch):
+    client, index = isolated_search_index
+    await SearchClient(client, index).ensure_index()
+    original_uuid = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    persistence = ContentPersistence(sessions)
+    event = page_event()
+    page = await persistence.prepare(event, extracted(), ())
+    managed = SearchClient(client, index, expected_uuid=original_uuid)
+    written, release = asyncio.Event(), asyncio.Event()
+    original_index = client.index
+
+    async def hold_response(*args, **kwargs):
+        response = await original_index(*args, **kwargs)
+        written.set()
+        await asyncio.wait_for(release.wait(), 10)
+        return response
+
+    monkeypatch.setattr(client, "index", hold_response)
+    task = asyncio.create_task(SearchProjection(persistence, managed).upsert(page))
+    try:
+        await asyncio.wait_for(written.wait(), 10)
+        await client.indices.delete(index=index)
+        await SearchClient(client, index).ensure_index()
+        release.set()
+        with pytest.raises(IncompatibleMappingError):
+            await asyncio.wait_for(task, 10)
+        assert (await persistence.load(event)).state == "indexing_pending"
+        async with sessions() as session:
+            assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+                OutboxEvent.payload["url_id"].astext == str(event.url_id))) == 0
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_projection_writes_database_version_with_strict_external(sessions, isolated_search_index):

@@ -96,6 +96,72 @@ async def test_lifecycle_readiness_delivery_and_shutdown(
     assert app.state.session_factory is None and not app.state.ready
 
 
+async def test_replaced_index_fails_closed_and_replays_original_delivery(
+        isolated_database, isolated_search_index, storage_bucket, defined_content_topology, broker_channel):
+    from sqlalchemy import func
+
+    from crawler_content.messaging.replay import replay_delivery
+    from crawler_content.models import OutboxEvent, ProcessedEvent
+
+    client, index = isolated_search_index
+    await SearchClient(client, index).ensure_index()
+    original = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+    app = create_app(managed=True, settings=configured(isolated_database, storage_bucket, index, original))
+    s3, bucket, *_ = storage_bucket
+    event = page_event().model_copy(update={"content_ref": uuid4().hex})
+    body = event.model_dump_json().encode()
+    await s3.put_object(Bucket=bucket, Key=event.content_ref, Body=b"<p>Text body</p>")
+    exchanges, queues = defined_content_topology
+    async with app.router.lifespan_context(app):  # noqa: SIM117
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+            await client.indices.delete(index=index)
+            await SearchClient(client, index).ensure_index()
+            replacement = (await client.indices.get_settings(index=index, flat_settings=True))[index]["settings"]["index.uuid"]
+            await exchanges["crawler.topic"].publish(aio_pika.Message(body, message_id=str(event.event_id)), "page.fetched")
+            async with queues["page.fetched.content.dlq"].iterator() as messages:
+                dead = await asyncio.wait_for(anext(messages), 20)
+                assert dead.message_id == str(event.event_id) and dead.body == body
+                async with app.state.session_factory() as session:
+                    page = await session.scalar(select(Page).where(Page.url_id == event.url_id))
+                    assert page.processing_state == "indexing_pending"
+                    assert await session.scalar(select(func.count()).select_from(ProcessedEvent).where(
+                        ProcessedEvent.event_id == event.event_id)) == 1
+                    assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+                        OutboxEvent.payload["url_id"].astext == str(event.url_id))) == 0
+                    page_id = page.id
+                assert not await client.exists(index=index, id=str(page_id))
+                assert (await http.get("/health")).status_code == 503
+                await exchanges["crawler.topic"].publish(
+                    aio_pika.Message(body, message_id=str(event.event_id)), "page.fetched")
+                repeated = await asyncio.wait_for(anext(messages), 20)
+                assert repeated.message_id == str(event.event_id) and repeated.body == body
+                await repeated.ack()
+                async with app.state.session_factory() as session:
+                    assert (await session.get(Page, page_id)).processing_state == "indexing_pending"
+                    assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+                        OutboxEvent.payload["url_id"].astext == str(event.url_id))) == 0
+                assert not await client.exists(index=index, id=str(page_id))
+                await dead.nack(requeue=True)
+    dead = await queues["page.fetched.content.dlq"].get(timeout=3)
+    await replay_delivery(dead, broker_channel.default_exchange)
+    recovered = create_app(managed=True, settings=configured(isolated_database, storage_bucket, index, replacement))
+    async with recovered.router.lifespan_context(recovered):
+        async def completed():
+            while True:
+                async with recovered.state.session_factory() as session:
+                    page = await session.scalar(select(Page).where(Page.url_id == event.url_id))
+                    if page is not None and page.processing_state == "indexed":
+                        routes = (await session.scalars(select(OutboxEvent.routing_key).where(
+                            OutboxEvent.payload["url_id"].astext == str(event.url_id)))).all()
+                        assert sorted(routes) == ["links.extracted", "page.processed"]
+                        assert await session.scalar(select(func.count()).select_from(ProcessedEvent).where(
+                            ProcessedEvent.event_id == event.event_id)) == 1
+                        return
+                await asyncio.sleep(.05)
+        await asyncio.wait_for(completed(), 20)
+        assert await client.exists(index=index, id=str(page_id))
+
+
 async def test_shutdown_requeues_unfinished_delivery(
     isolated_database, isolated_search_index, storage_bucket, defined_content_topology, monkeypatch,
 ):
