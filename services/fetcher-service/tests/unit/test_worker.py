@@ -151,3 +151,15 @@ async def test_start_creates_http_session_and_close_closes_it(worker, monkeypatc
     assert session.closed
     publisher.queue.cancel.assert_awaited_once_with("consumer")
     redis.aclose.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_success_preserves_charset_for_snapshot_and_event(worker, message, event):
+    content_type = "text/html; charset=windows-1251"
+    body = "Привет".encode("windows-1251")
+    worker.fetch.return_value = FetchedResponse("https://example.com/page", 200, content_type, body)
+    await worker.handle_message(message)
+    worker.storage.put_for_event.assert_awaited_once()
+    assert worker.storage.put_for_event.await_args.args == (event, body, content_type)
+    outcome = worker.lease_client.submit.await_args.args[0]
+    assert outcome.content_type == content_type and outcome.content_ref == "object-key"
+    message.ack.assert_awaited_once()

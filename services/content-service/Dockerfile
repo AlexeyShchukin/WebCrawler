@@ -25,5 +25,9 @@ RUN groupadd --gid 10001 crawler \
 
 WORKDIR /app/services/content-service
 COPY --from=builder --chown=crawler:crawler /app/services/content-service/.venv .venv
+COPY --from=builder --chown=crawler:crawler /app/services/content-service/alembic.ini alembic.ini
+COPY --from=builder --chown=crawler:crawler /app/services/content-service/alembic alembic
 
 USER crawler
+
+CMD ["uvicorn", "crawler_content.app:create_managed_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

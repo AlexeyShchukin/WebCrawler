@@ -1,0 +1,409 @@
+name: content-audit-e2e
+x-frontier-env:
+  POSTGRES_USER: content_e2e_admin
+  POSTGRES_PASSWORD: content-e2e-admin-only
+  FRONTIER_DATABASE_HOST: postgres
+  FRONTIER_DATABASE_PORT: '5432'
+  FRONTIER_DATABASE_NAME: frontier_db
+  RABBITMQ_USER: content_e2e_broker
+  RABBITMQ_PASSWORD: content-e2e-broker-only
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: '5672'
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: content_e2e_admin
+      POSTGRES_PASSWORD: content-e2e-admin-only
+    tmpfs:
+    - /var/lib/postgresql/data
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U "$$POSTGRES_USER" -d postgres
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+    - control
+    ports:
+    - 127.0.0.1:25439:5432
+    volumes:
+    - ../../../../infrastructure/postgres/init/01-create-service-databases.sql:/docker-entrypoint-initdb.d/01-databases.sql:ro
+  rabbitmq:
+    image: rabbitmq:4-management
+    user: "999:999"
+    tmpfs:
+    - /var/lib/rabbitmq:uid=999,gid=999,mode=0700
+    environment:
+      RABBITMQ_DEFAULT_USER: content_e2e_broker
+      RABBITMQ_DEFAULT_PASS: content-e2e-broker-only
+    ports:
+    - 127.0.0.1:29867:5672
+    - 127.0.0.1:29872:15672
+    healthcheck:
+      test:
+      - CMD
+      - rabbitmq-diagnostics
+      - -q
+      - ping
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    networks:
+    - control
+  rabbitmq-init:
+    image: rabbitmq:4-management
+    environment:
+      RABBITMQADMIN_TARGET_HOST: rabbitmq
+      RABBITMQADMIN_TARGET_PORT: '15672'
+      RABBITMQADMIN_USERNAME: content_e2e_broker
+      RABBITMQADMIN_PASSWORD: content-e2e-broker-only
+      RABBITMQADMIN_NON_INTERACTIVE_MODE: 'true'
+    volumes:
+    - ../../../../infrastructure/rabbitmq/bootstrap.sh:/usr/local/bin/bootstrap:ro
+    - ../../../../infrastructure/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+    entrypoint:
+    - /bin/sh
+    - /usr/local/bin/bootstrap
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+    - control
+  redis:
+    image: redis:8-alpine
+    environment:
+      REDIS_PASSWORD: content-e2e-redis-only
+    command:
+    - sh
+    - -c
+    - exec redis-server --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"
+    ports:
+    - 127.0.0.1:29879:6379
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - redis-cli --no-auth-warning -a "$$REDIS_PASSWORD" ping
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+    - control
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-07-23T15-54-02Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: content-e2e-minio
+      MINIO_ROOT_PASSWORD: content-e2e-minio-only
+    ports:
+    - 127.0.0.1:29900:9000
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - curl -fsS http://localhost:9000/minio/health/live
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+    - control
+  minio-init:
+    image: quay.io/minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: content-e2e-minio
+      MINIO_ROOT_PASSWORD: content-e2e-minio-only
+      OBJECT_STORAGE_BUCKET: content-e2e-raw
+      RAW_CONTENT_RETENTION_DAYS: '1'
+    volumes:
+    - ../../../../infrastructure/minio/bootstrap.sh:/usr/local/bin/bootstrap:ro
+    entrypoint:
+    - /bin/sh
+    - /usr/local/bin/bootstrap
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+    - control
+  frontier-migrate:
+    image: content-audit-e2e-frontier
+    build:
+      context: ../../../..
+      dockerfile: services/frontier-service/Dockerfile
+    command:
+    - alembic
+    - upgrade
+    - head
+    environment:
+      POSTGRES_USER: content_e2e_admin
+      POSTGRES_PASSWORD: content-e2e-admin-only
+      FRONTIER_DATABASE_HOST: postgres
+      FRONTIER_DATABASE_PORT: '5432'
+      FRONTIER_DATABASE_NAME: frontier_db
+      RABBITMQ_USER: content_e2e_broker
+      RABBITMQ_PASSWORD: content-e2e-broker-only
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: '5672'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+    - control
+  frontier:
+    image: content-audit-e2e-frontier
+    environment:
+      POSTGRES_USER: content_e2e_admin
+      POSTGRES_PASSWORD: content-e2e-admin-only
+      FRONTIER_DATABASE_HOST: postgres
+      FRONTIER_DATABASE_PORT: '5432'
+      FRONTIER_DATABASE_NAME: frontier_db
+      RABBITMQ_USER: content_e2e_broker
+      RABBITMQ_PASSWORD: content-e2e-broker-only
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: '5672'
+      OUTBOX_POLL_INTERVAL_SECONDS: '0.1'
+    ports:
+    - 127.0.0.1:29880:8000
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:8000/health',
+        timeout=2)
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      frontier-migrate:
+        condition: service_completed_successfully
+      rabbitmq-init:
+        condition: service_completed_successfully
+    networks:
+    - control
+  fixture:
+    image: content-audit-e2e-fetcher
+    build:
+      context: ../../../..
+      dockerfile: services/fetcher-service/Dockerfile
+    command:
+    - python
+    - /content-test/graph_origin.py
+    volumes:
+    - ../../../fetcher-service/tests/e2e:/test:ro
+    - ./:/content-test:ro
+    ports:
+    - 127.0.0.1:29889:8080
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:8080/health',
+        timeout=2)
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      frontier:
+        condition: service_healthy
+    networks:
+      control: null
+      origin:
+        ipv4_address: 93.184.217.3
+  fetcher:
+    image: content-audit-e2e-fetcher
+    stop_grace_period: 30s
+    environment:
+      RABBITMQ_USER: content_e2e_broker
+      RABBITMQ_PASSWORD: content-e2e-broker-only
+      RABBITMQ_HOST: fixture
+      RABBITMQ_PORT: '5673'
+      REDIS_PASSWORD: content-e2e-redis-only
+      REDIS_HOST: redis
+      OBJECT_STORAGE_ENDPOINT: http://minio:9000
+      OBJECT_STORAGE_ACCESS_KEY: content-e2e-minio
+      OBJECT_STORAGE_SECRET_KEY: content-e2e-minio-only
+      OBJECT_STORAGE_BUCKET: content-e2e-raw
+      FRONTIER_INTERNAL_URL: http://fixture:8080
+      ORIGIN_REQUESTS_PER_SECOND: '10'
+    ports:
+    - 127.0.0.1:29881:8000
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:8000/health',
+        timeout=2)
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      fixture:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      control: null
+      origin:
+        ipv4_address: 93.184.217.2
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: 'false'
+      action.auto_create_index: 'false'
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+    - 127.0.0.1:29200:9200
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=1s'
+        > /dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+    - control
+  content-bootstrap:
+    image: content-audit-e2e-content
+    build: &id001
+      context: ../../../..
+      dockerfile: services/content-service/Dockerfile
+    command:
+    - python
+    - /test/bootstrap_db.py
+    environment:
+      POSTGRES_USER: content_e2e_admin
+      POSTGRES_PASSWORD: content-e2e-admin-only
+      CONTENT_DATABASE_HOST: postgres
+      CONTENT_DATABASE_PORT: '5432'
+      CONTENT_DATABASE_NAME: content_db
+      E2E_RUNTIME_PASSWORD: content-e2e-runtime-only
+      E2E_MIGRATOR_PASSWORD: content-e2e-migrator-only
+    volumes: &id002
+    - ./:/test:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+    - control
+  content-migrate:
+    image: content-audit-e2e-content
+    build: *id001
+    command:
+    - alembic
+    - upgrade
+    - head
+    environment:
+      POSTGRES_USER: content_migrator
+      POSTGRES_PASSWORD: content-e2e-migrator-only
+      CONTENT_DATABASE_HOST: postgres
+      CONTENT_DATABASE_PORT: '5432'
+      CONTENT_DATABASE_NAME: content_db
+    depends_on:
+      content-bootstrap:
+        condition: service_completed_successfully
+    networks:
+    - control
+  content-index-init:
+    image: content-audit-e2e-content
+    build: *id001
+    user: 0:0
+    command:
+    - python
+    - /test/provision_index.py
+    volumes:
+    - ./:/test:ro
+    - index_identity:/shared
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+    - control
+  gates:
+    image: content-audit-e2e-content
+    build: *id001
+    command:
+    - python
+    - /test/gate_server.py
+    volumes: *id002
+    ports:
+    - 127.0.0.1:29890:8081
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health',timeout=2)
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks:
+    - control
+  content:
+    image: content-audit-e2e-content
+    build: *id001
+    stop_grace_period: 60s
+    command:
+    - python
+    - /test/launch_content.py
+    environment:
+      POSTGRES_USER: content_runtime
+      POSTGRES_PASSWORD: content-e2e-runtime-only
+      CONTENT_DATABASE_HOST: postgres
+      CONTENT_DATABASE_PORT: '5432'
+      CONTENT_DATABASE_NAME: content_db
+      RABBITMQ_USER: content_e2e_broker
+      RABBITMQ_PASSWORD: content-e2e-broker-only
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: '5672'
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      ELASTICSEARCH_INDEX: content-e2e-pages
+      OBJECT_STORAGE_ENDPOINT: http://minio:9000
+      OBJECT_STORAGE_ACCESS_KEY: content-e2e-minio
+      OBJECT_STORAGE_SECRET_KEY: content-e2e-minio-only
+      OBJECT_STORAGE_BUCKET: content-e2e-raw
+      CONTENT_E2E_GATES_URL: http://gates:8081
+      PYTHONPATH: /test
+    volumes:
+    - ./:/test:ro
+    - index_identity:/shared:ro
+    ports:
+    - 127.0.0.1:29882:8000
+    healthcheck:
+      test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=5)
+      interval: 3s
+      timeout: 6s
+      retries: 30
+    depends_on:
+      content-migrate:
+        condition: service_completed_successfully
+      content-index-init:
+        condition: service_completed_successfully
+      rabbitmq-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      gates:
+        condition: service_healthy
+    networks:
+    - control
+networks:
+  control: null
+  origin:
+    internal: true
+    ipam:
+      config:
+      - subnet: 93.184.217.0/28
+volumes:
+  index_identity: {}

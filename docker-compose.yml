@@ -126,6 +126,7 @@ services:
     environment:
       discovery.type: single-node
       xpack.security.enabled: "false"
+      action.auto_create_index: "false"
       ES_JAVA_OPTS: -Xms512m -Xmx512m
     ports:
       - "127.0.0.1:9200:9200"
@@ -271,16 +272,47 @@ services:
       - object_storage
       - fetcher_egress
 
+  content-migrate:
+    profiles: ["services"]
+    image: webcrawler-content:local
+    build:
+      context: .
+      dockerfile: services/content-service/Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    environment:
+      POSTGRES_USER: content_migrator
+      POSTGRES_PASSWORD: ${CONTENT_MIGRATOR_PASSWORD:?set CONTENT_MIGRATOR_PASSWORD in .env}
+      CONTENT_DATABASE_HOST: postgres
+      CONTENT_DATABASE_PORT: "5432"
+      CONTENT_DATABASE_NAME: content_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - content_postgres
+
   content:
     profiles: ["services"]
+    image: webcrawler-content:local
     restart: unless-stopped
+    stop_grace_period: 60s
     build:
       context: .
       dockerfile: services/content-service/Dockerfile
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/content_db
-      RABBITMQ_URL: amqp://${RABBITMQ_USER:?set RABBITMQ_USER in .env}:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/
+      POSTGRES_USER: content_runtime
+      POSTGRES_PASSWORD: ${CONTENT_RUNTIME_PASSWORD:?set CONTENT_RUNTIME_PASSWORD in .env}
+      CONTENT_DATABASE_HOST: postgres
+      CONTENT_DATABASE_PORT: "5432"
+      CONTENT_DATABASE_NAME: content_db
+      RABBITMQ_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
       ELASTICSEARCH_URL: http://elasticsearch:9200
+      ELASTICSEARCH_INDEX: ${ELASTICSEARCH_INDEX:?set verified ELASTICSEARCH_INDEX in .env}
+      ELASTICSEARCH_INDEX_UUID: ${ELASTICSEARCH_INDEX_UUID:?set verified ELASTICSEARCH_INDEX_UUID in .env}
       OBJECT_STORAGE_ENDPOINT: http://minio:9000
       OBJECT_STORAGE_ACCESS_KEY: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
       OBJECT_STORAGE_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
@@ -288,12 +320,20 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      content-migrate:
+        condition: service_completed_successfully
       rabbitmq-init:
         condition: service_completed_successfully
       minio-init:
         condition: service_completed_successfully
       elasticsearch:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     networks:
       - api_content
       - content_postgres

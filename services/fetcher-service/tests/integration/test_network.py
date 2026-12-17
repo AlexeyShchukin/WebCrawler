@@ -345,7 +345,7 @@ async def test_accepts_html_content_type_with_parameters(
             chain_timeout_seconds=120, resolver=public_resolver,
         )
 
-    assert fetched.content_type == "text/html"
+    assert fetched.content_type == "text/html; charset=utf-8"
 
 
 @pytest.mark.asyncio
@@ -362,7 +362,7 @@ async def test_fetches_xhtml_with_or_without_parameters(http_server, public_reso
     async with local_session() as session:
         response = await fetch_html(session, http_server.url("/xhtml"), max_body_bytes=1024,
                                     chain_timeout_seconds=2, resolver=public_resolver)
-    assert response.content_type == "application/xhtml+xml"
+    assert response.content_type == content_type
     assert response.body == body
 
 
@@ -556,3 +556,24 @@ async def test_chain_timeout_covers_multiple_redirects(http_server, public_resol
             await fetch_html(session, http_server.url("/start"), max_body_bytes=100,
                              resolver=public_resolver, chain_timeout_seconds=1.0)
     assert len(visited) >= 2
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("header", "expected"), [
+    ("text/html", "text/html"),
+    ("text/html; charset=WINDOWS-1251", "text/html; charset=windows-1251"),
+    ("text/html; charset=unknown-charset", "text/html; charset=unknown-charset"),
+    ('text/html; charset="bad charset"', "text/html"),
+    ("text/html; charset=" + "a" * 65, "text/html"),
+])
+async def test_content_type_preserves_only_valid_bounded_charset(http_server, public_resolver, header, expected):
+    body = b"<title>unchanged</title>"
+
+    async def html(_request):
+        return web.Response(body=body, headers={"Content-Type": header})
+
+    http_server.handlers["/charset-policy"] = html
+    async with local_session() as session:
+        response = await fetch_html(session, http_server.url("/charset-policy"), max_body_bytes=1024,
+                                    chain_timeout_seconds=2, resolver=public_resolver)
+    assert response.content_type == expected
+    assert response.body == body
