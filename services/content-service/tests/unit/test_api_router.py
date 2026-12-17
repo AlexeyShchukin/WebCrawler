@@ -162,3 +162,51 @@ async def test_page_query_database_error_is_handled_by_yield_dependency(monkeypa
     assert result.status_code == 503
     assert result.json() == {"detail": "Page storage unavailable"}
     assert "private" not in result.text and "secret" not in result.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total,offset,score,has_hit,expected", [
+    (1, 0, True, True, 500), (0, 0, 1.0, True, 500),
+    (1, 0, 1.0, False, 500), (1, 0, 1.0, True, 200),
+    (1, 1, 1.0, False, 200), (2, 1, 1.0, True, 200),
+])
+async def test_real_elasticsearch_client_rejects_inconsistent_results(total, offset, score, has_hit, expected):
+    import asyncio
+    import json
+
+    from elasticsearch import AsyncElasticsearch
+
+    from crawler_content.search.client import SearchClient
+
+    hit = {"_score": score, "_source": {"page_id": str(uuid4()), "crawl_id": str(uuid4()),
+                                        "url": "https://example.test/", "title": "Title"}}
+    payload = {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+               "hits": {"total": {"value": total, "relation": "eq"}, "hits": [hit] if has_hit else []}}
+
+    async def serve(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            body = json.dumps(payload).encode()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         b"X-Elastic-Product: Elasticsearch\r\nConnection: close\r\n"
+                         + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        async with AsyncElasticsearch(f"http://127.0.0.1:{port}", max_retries=0) as transport:  # noqa: SIM117
+            async with client(search=SearchClient(transport, "pages")) as http:
+                response = await http.get("/internal/search", params={"q": "word", "offset": offset})
+        assert response.status_code == expected
+        if expected == 500:
+            assert response.json() == {"detail": "Search unavailable"}
+        else:
+            assert response.json()["total"] == total
+            assert len(response.json()["items"]) == int(has_hit)
+    finally:
+        server.close()
+        await server.wait_closed()

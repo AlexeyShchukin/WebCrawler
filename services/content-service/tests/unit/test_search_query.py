@@ -11,7 +11,7 @@ from crawler_content.search.client import SearchClient
 
 def response(page_id, crawl_id):
     return {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
-            "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{
+            "hits": {"total": {"value": 3, "relation": "eq"}, "hits": [{
         "_score": 1.5,
         "_source": {"page_id": str(page_id), "crawl_id": str(crawl_id),
                     "url": "https://example.test/", "title": "Title", "text": "secret source"},
@@ -35,7 +35,7 @@ async def test_search_builds_bounded_query_and_returns_only_public_fields(text, 
     assert args["query"]["bool"]["filter"] == [{"term": {"crawl_id": str(crawl_id)}}]
     assert args["sort"] == [{"_score": "desc"}, {"page_id": "asc"}]
     assert (args["size"], args["from_"], args["track_total_hits"]) == (3, 2, True)
-    assert result.total == 1 and result.items[0].page_id == page_id
+    assert result.total == 3 and result.items[0].page_id == page_id
     assert "text" not in result.items[0].model_dump()
     assert result.items[0].highlights is None
 

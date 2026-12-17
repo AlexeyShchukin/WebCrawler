@@ -109,6 +109,10 @@ class SearchClient:
                 raise InvalidSearchDocumentError("Search hits response is invalid")
             if timed_out or failed or successful != total_shards or total.get("relation") != "eq":
                 raise IncompleteSearchError("Search response is incomplete")
+            if len(raw_hits) != min(query.limit, max(0, total["value"] - query.offset)):
+                raise InvalidSearchDocumentError("Search hit count is inconsistent")
+            if any(isinstance(hit, Mapping) and isinstance(hit.get("_score"), bool) for hit in raw_hits):
+                raise InvalidSearchDocumentError("Search score is invalid")
             items = [SearchItem(
                 page_id=hit["_source"]["page_id"],
                 crawl_id=hit["_source"]["crawl_id"],
