@@ -501,8 +501,10 @@ async def test_rebuild_refuses_replaced_index_after_validation(rebuild_sessions,
             count = await original_validate(*args)
             observed.append((await client.indices.get_settings(index=target, flat_settings=True))[
                 target]["settings"]["index.uuid"])
+            mapping = (await client.indices.get_mapping(index=target))[target]["mappings"]
             await client.indices.delete(index=target)
-            await client.indices.create(index=target)
+            await client.indices.create(index=target, mappings=mapping)
+            assert (await client.indices.get_mapping(index=target))[target]["mappings"] == mapping
             return count
 
         monkeypatch.setattr(module, "validate_rebuild", replace_after_validation)
