@@ -639,6 +639,8 @@ All runtime configuration is supplied through environment variables. Secrets are
 | `DATABASE_POOL_TIMEOUT_SECONDS` | Frontier, Content | Maximum wait for an available database connection; default `30` |
 | `RABBITMQ_URL` | Frontier, Fetcher, Content | RabbitMQ connection string |
 | `ELASTICSEARCH_URL` | Content | Elasticsearch connection string |
+| `ELASTICSEARCH_INDEX` | Content | Name of the active Elasticsearch index, required for managed startup and the rebuild CLI |
+| `ELASTICSEARCH_INDEX_UUID` | Content | Expected index UUID, required only by the managed service to verify index identity |
 | `REDIS_URL` | Fetcher | Shared origin policy state |
 | `OBJECT_STORAGE_ENDPOINT` | Fetcher, Content | S3-compatible storage endpoint; MinIO locally |
 | `OBJECT_STORAGE_ACCESS_KEY` | Fetcher, Content | Object-storage access key |
