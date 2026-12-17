@@ -3,8 +3,9 @@
 Revision ID: 0002_outbox_retry_schedule
 Revises: 0001_content_initial_schema
 """
-from alembic import op
 import sqlalchemy as sa
+
+from alembic import op
 
 revision = "0002_outbox_retry_schedule"
 down_revision = "0001_content_initial_schema"
