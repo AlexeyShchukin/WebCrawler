@@ -27,3 +27,5 @@ WORKDIR /app/services/api-service
 COPY --from=builder --chown=crawler:crawler /app/services/api-service/.venv .venv
 
 USER crawler
+
+CMD ["uvicorn", "crawler_api.app:app", "--host", "0.0.0.0", "--port", "8000"]
