@@ -32,6 +32,12 @@ class CreateCrawlResponse(BaseModel):
     crawl_id: UUID
 
 
+class CrawlStatusResponse(BaseModel):
+    crawl_id: UUID
+    state: str
+    url_counts: dict[str, int]
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10))
@@ -72,5 +78,26 @@ async def create_crawl(payload: CreateCrawlRequest, request: Request) -> CreateC
             if response.status != 201:
                 raise HTTPException(status_code=502, detail="Frontier unavailable")
             return CreateCrawlResponse.model_validate(await response.json())
+    except (aiohttp.ClientError, TimeoutError, ValueError, ValidationError) as error:
+        raise HTTPException(status_code=502, detail="Frontier unavailable") from error
+
+
+@app.get("/crawls/{crawl_id}", response_model=CrawlStatusResponse)
+async def get_crawl_status(crawl_id: UUID, request: Request) -> CrawlStatusResponse:
+    base_url = os.environ.get("FRONTIER_INTERNAL_URL", "").rstrip("/")
+    if not base_url:
+        raise HTTPException(status_code=503, detail="API configuration unavailable")
+    try:
+        async with request.app.state.http_session.get(
+            f"{base_url}/internal/crawls/{crawl_id}", allow_redirects=False
+        ) as response:
+            if response.status == 404:
+                raise HTTPException(status_code=404, detail="Crawl not found")
+            if response.status != 200:
+                raise HTTPException(status_code=502, detail="Frontier unavailable")
+            result = CrawlStatusResponse.model_validate(await response.json())
+            if result.crawl_id != crawl_id:
+                raise HTTPException(status_code=502, detail="Frontier unavailable")
+            return result
     except (aiohttp.ClientError, TimeoutError, ValueError, ValidationError) as error:
         raise HTTPException(status_code=502, detail="Frontier unavailable") from error

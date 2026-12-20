@@ -8,3 +8,6 @@ Set `ADMIN_API_KEY` and `FRONTIER_INTERNAL_URL` before creating crawls. Send
 `POST /crawls` with the `X-API-Key` header and a JSON body such as
 `{"start_urls": ["https://example.com/"]}`. The response contains a `crawl_id`.
 The API key is required for this administrative operation.
+
+Retrieve crawl state and URL counters with `GET /crawls/{crawl_id}`. This
+read-only endpoint does not require an API key; an unknown crawl returns 404.
