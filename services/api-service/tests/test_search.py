@@ -1,0 +1,128 @@
+import json
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import aiohttp
+import pytest
+from fastapi.testclient import TestClient
+
+from crawler_api.app import app
+
+
+@pytest.fixture
+def content(monkeypatch):
+    monkeypatch.setenv("CONTENT_INTERNAL_URL", "http://content:8000")
+    session = MagicMock()
+    session.close = AsyncMock()
+    response = MagicMock(status=200)
+    response.json = AsyncMock(return_value={
+        "items": [{"page_id": "27f7b568-a357-44d2-a7fc-b4144bdf379e",
+                   "crawl_id": "39f7b568-a357-44d2-a7fc-b4144bdf379e",
+                   "url": "https://example.com/", "title": "Example", "score": 1.0,
+                   "highlights": ["an <em>example</em>"]}],
+        "total": 1, "limit": 20, "offset": 0,
+    })
+    session.get.return_value.__aenter__ = AsyncMock(return_value=response)
+    session.get.return_value.__aexit__ = AsyncMock(return_value=None)
+    with patch("aiohttp.ClientSession", return_value=session):
+        yield session, response
+
+
+def test_search_is_public_and_returns_content_results(content, monkeypatch):
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    session, upstream = content
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example"})
+    assert response.status_code == 200
+    assert response.json() == upstream.json.return_value
+    session.get.assert_called_once_with("http://content:8000/internal/search", params={"q": "example", "limit": 20, "offset": 0}, allow_redirects=False)
+
+
+@pytest.mark.parametrize("limit,offset", [(1, 0), (100, 9900), (1, 9999)])
+def test_pagination_boundaries_are_forwarded(content, limit, offset):
+    session, upstream = content
+    upstream.json.return_value.update(limit=limit, offset=offset)
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example", "limit": limit, "offset": offset})
+    assert response.status_code == 200
+    assert session.get.call_args.kwargs["params"] == {"q": "example", "limit": limit, "offset": offset}
+
+
+@pytest.mark.parametrize("limit,offset", [(0, 0), (101, 0), (20, -1), (2, 9999), (1, 10000)])
+def test_invalid_pagination_is_rejected(content, limit, offset):
+    session, _ = content
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example", "limit": limit, "offset": offset})
+    assert response.status_code == 422
+    session.get.assert_not_called()
+
+
+def test_too_many_items_are_rejected(content):
+    _, upstream = content
+    upstream.json.return_value["limit"] = 1
+    upstream.json.return_value["items"] *= 2
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example", "limit": 1})
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize("returned_limit,returned_offset", [(2, 5), (1, 6)])
+def test_mismatched_page_metadata_is_rejected(content, returned_limit, returned_offset):
+    _, upstream = content
+    upstream.json.return_value.update(limit=returned_limit, offset=returned_offset)
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example", "limit": 1, "offset": 5})
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize("query", ["", "   ", "x" * 501, '"   "'])
+def test_invalid_query_is_rejected(content, query):
+    session, _ = content
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": query})
+    assert response.status_code == 422
+    session.get.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [302, 422, 500, 503])
+def test_bad_upstream_status_is_sanitized(content, status):
+    _, upstream = content
+    upstream.status = status
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example"})
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Content unavailable"}
+
+
+def test_invalid_upstream_response_is_rejected(content):
+    _, upstream = content
+    upstream.json.return_value = {"items": "invalid"}
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example"})
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize("error", [json.JSONDecodeError("invalid", "x", 0), aiohttp.ContentTypeError(None, ())])
+def test_invalid_upstream_json_is_rejected(content, error):
+    _, upstream = content
+    upstream.json.side_effect = error
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example"})
+    assert response.status_code == 502
+
+
+def test_content_timeout_is_sanitized(content):
+    session, _ = content
+    session.get.side_effect = TimeoutError("private detail")
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example"})
+    assert response.status_code == 502
+    assert "private detail" not in response.text
+
+
+def test_missing_content_configuration(content, monkeypatch):
+    session, _ = content
+    monkeypatch.delenv("CONTENT_INTERNAL_URL")
+    with TestClient(app) as client:
+        response = client.get("/search", params={"q": "example"})
+    assert response.status_code == 503
+    session.get.assert_not_called()
