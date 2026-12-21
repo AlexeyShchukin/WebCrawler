@@ -19,3 +19,10 @@ def test_openapi_metadata() -> None:
     schema = response.json()
     assert schema["info"]["title"] == "Web Crawler API"
     assert schema["info"]["version"] == "0.1.0"
+
+
+def test_openapi_documents_write_auth_and_public_search() -> None:
+    schema = client.get("/openapi.json").json()
+    assert {"APIKeyHeader": []} in schema["paths"]["/crawls"]["post"]["security"]
+    assert schema["components"]["securitySchemes"]["APIKeyHeader"]["name"] == "X-API-Key"
+    assert not schema["paths"]["/search"]["get"].get("security")

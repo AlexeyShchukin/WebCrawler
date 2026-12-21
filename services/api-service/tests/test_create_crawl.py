@@ -49,11 +49,16 @@ def test_create_forwards_to_frontier_and_reuses_session(configured, session, cap
     session.close.assert_awaited_once()
     assert session.post.call_args.args[0] == "http://frontier:8000/internal/crawls"
     assert session.post.call_args.kwargs["json"] == {"seed_urls": ["https://example.com/"]}
+    assert "test-key" not in repr(session.post.call_args)
     assert "test-key" not in caplog.text
 
 
-def test_missing_configuration_fails_closed(monkeypatch, session):
-    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+@pytest.mark.parametrize("configured_key", [None, "", "   "])
+def test_missing_configuration_fails_closed(monkeypatch, session, configured_key):
+    if configured_key is None:
+        monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("ADMIN_API_KEY", configured_key)
     with TestClient(app) as client:
         response = client.post("/crawls", headers={"X-API-Key": "anything"}, json={"start_urls": ["https://example.com"]})
     assert response.status_code == 503
