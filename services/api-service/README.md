@@ -16,3 +16,6 @@ Search indexed pages with `GET /search?q=...`. Search is public; Content's
 response includes result highlights and pagination metadata. Optional `limit`
 (1–100, default 20) and `offset` (0–9999, default 0) select the page; their
 sum must not exceed 10000.
+
+Retrieve page metadata and keywords with `GET /pages/{page_id}`. This read-only
+endpoint currently does not require an API key; an unknown page returns 404.
