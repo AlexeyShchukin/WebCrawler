@@ -28,4 +28,4 @@ COPY --from=builder --chown=crawler:crawler /app/services/api-service/.venv .ven
 
 USER crawler
 
-CMD ["uvicorn", "crawler_api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "crawler_api.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]

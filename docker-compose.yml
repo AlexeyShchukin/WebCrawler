@@ -143,6 +143,8 @@ services:
   api:
     profiles: ["services"]
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
     build:
       context: .
       dockerfile: services/api-service/Dockerfile
@@ -150,14 +152,26 @@ services:
       ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY in .env}
       FRONTIER_INTERNAL_URL: http://frontier:8000
       CONTENT_INTERNAL_URL: http://content:8000
+      API_MAX_START_URLS: ${API_MAX_START_URLS:-100}
+      API_RATE_CREATE_PER_MINUTE: ${API_RATE_CREATE_PER_MINUTE:-10}
+      API_RATE_SEARCH_PER_MINUTE: ${API_RATE_SEARCH_PER_MINUTE:-60}
+      API_RATE_READ_PER_MINUTE: ${API_RATE_READ_PER_MINUTE:-120}
+      MAX_URL_LENGTH: ${MAX_URL_LENGTH:-4096}
     depends_on:
       frontier:
         condition: service_started
       content:
         condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     networks:
       - api_frontier
       - api_content
+      - api_ingress
 
   frontier-migrate:
     profiles: ["services"]
@@ -343,6 +357,8 @@ services:
 
 networks:
   postgres_host:
+  api_ingress:
+    driver: bridge
   api_frontier:
     internal: true
   api_content:

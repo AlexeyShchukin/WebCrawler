@@ -118,7 +118,7 @@ Endpoints:
 |---|---|---|
 | `POST` | `/crawls` | Create a crawl from `start_urls` |
 | `GET` | `/crawls/{crawl_id}` | Return crawl state and counters |
-| `GET` | `/search?q=...` | Search indexed pages |
+| `GET` | `/search?q=...` | Search indexed pages, optionally filtered by `crawl_id` |
 | `GET` | `/pages/{page_id}` | Return stored page metadata and keywords |
 
 API calls `POST /internal/crawls` and `GET /internal/crawls/{crawl_id}` on Frontier. It calls `GET /internal/search` and `GET /internal/pages/{page_id}` on Content. These calls use aiohttp as an internal asynchronous HTTP client; API does not connect to service databases or Elasticsearch.
@@ -313,7 +313,7 @@ Fetcher calculates a suggested retry delay only after a retryable fetch-executio
 
 ### Internal service APIs
 
-Frontier exposes `POST /internal/crawls` and `GET /internal/crawls/{crawl_id}`. Content exposes `GET /internal/search` and `GET /internal/pages/{page_id}`. These endpoints are reachable only on their dedicated internal Docker networks; the API Service validates the public request, forwards it, and returns the response. Neither API request handler queries a service-owned database or Elasticsearch directly. Docker Compose also separates Frontier/PostgreSQL, Content/PostgreSQL, RabbitMQ, object storage, Fetcher/Redis, and Content/Elasticsearch onto dedicated internal networks. Fetcher alone joins a non-internal egress network for public website requests.
+Frontier exposes `POST /internal/crawls` and `GET /internal/crawls/{crawl_id}`. Content exposes `GET /internal/search` and `GET /internal/pages/{page_id}`. These endpoints are reachable only on their dedicated internal Docker networks; the API Service validates the public request, forwards it, and returns the response. Neither API request handler queries a service-owned database or Elasticsearch directly. Docker Compose also separates Frontier/PostgreSQL, Content/PostgreSQL, RabbitMQ, object storage, Fetcher/Redis, and Content/Elasticsearch onto dedicated internal networks. Fetcher joins a non-internal egress network for public website requests. API alone joins a separate non-internal `api_ingress` bridge to publish its port on localhost. This network also permits API outbound connections. API must use its network access only for its service responsibilities and must not fetch crawl URLs or bypass Fetcher's URL and SSRF protections; network-level egress enforcement is required if that separation must be enforced beyond application policy.
 
 ### Content controls
 
@@ -326,10 +326,11 @@ Frontier exposes `POST /internal/crawls` and `GET /internal/crawls/{crawl_id}`. 
 ### API controls
 
 - Validate URL count, search length, page size, and filter values with Pydantic.
+- API limits crawl creation to `API_MAX_START_URLS` seed URLs per request (default 100). API and Frontier use the same `MAX_URL_LENGTH` setting for input URLs; Frontier also checks the normalized URL.
 - Require `ADMIN_API_KEY` for crawl creation and other write operations.
 - Keep service-to-service endpoints on the internal Docker network.
 - Avoid logging query parameters that can contain sensitive values.
-- Add request rate limiting before exposing the API to the Internet.
+- API applies per-client fixed-window limits in one process: 10 crawl creations, 60 searches, and 120 combined page and crawl-status reads per minute by default. It returns 429 with `Retry-After` when a limit is exceeded. The limiter has a bounded 10,000-entry capacity and fails closed for new client buckets until a window expires. Health checks are exempt. Its state is process-local, so run one API worker and replica; distributed limiting is required before scaling API. The container disables proxy-header processing; a trusted proxy requires an explicit client-IP policy.
 
 ### Broker controls
 
@@ -648,6 +649,10 @@ All runtime configuration is supplied through environment variables. Secrets are
 | `OBJECT_STORAGE_BUCKET` | Fetcher, Content | Private bucket for raw fetched HTML |
 | `RAW_CONTENT_RETENTION_DAYS` | MinIO init job | Raw HTML retention period; default `30` days |
 | `ADMIN_API_KEY` | API | Protect crawler write operations |
+| `API_MAX_START_URLS` | API | Maximum seed URLs in one crawl creation request; default `100` |
+| `API_RATE_CREATE_PER_MINUTE` | API | Crawl creation requests per client per minute; default `10` |
+| `API_RATE_SEARCH_PER_MINUTE` | API | Search requests per client per minute; default `60` |
+| `API_RATE_READ_PER_MINUTE` | API | Combined page and crawl-status reads per client per minute; default `120` |
 | `FETCH_CONCURRENCY` | Fetcher | Maximum parallel HTTP requests per replica |
 | `HTTP_CONNECT_TIMEOUT_SECONDS` | Fetcher | Connection timeout |
 | `HTTP_READ_TIMEOUT_SECONDS` | Fetcher | Socket read timeout |
@@ -663,7 +668,7 @@ All runtime configuration is supplied through environment variables. Secrets are
 | `FETCH_LEASE_SECONDS` | Frontier, Fetcher | Lease duration after HTTP `claim`; default `120` |
 | `OUTBOX_POLL_INTERVAL_SECONDS` | Frontier | Interval for polling unpublished outbox events; default `1` |
 | `LEASE_RECOVERY_POLL_INTERVAL_SECONDS` | Frontier | Interval for recovering expired fetch leases; default `5` |
-| `MAX_URL_LENGTH` | Frontier | Maximum accepted URL length; default `4096` |
+| `MAX_URL_LENGTH` | API, Frontier | Maximum accepted URL length; default `4096` |
 
 ## Acceptance Criteria
 

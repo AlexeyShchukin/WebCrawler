@@ -30,6 +30,7 @@ def test_creation_requires_key(configured, session, key, caplog):
     with TestClient(app) as client:
         response = client.post("/crawls", headers=headers, json={"start_urls": ["https://example.com"]})
     assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == 'ApiKey realm="crawler"'
     session.post.assert_not_called()
     assert "test-key" not in caplog.text
     assert "wrong" not in caplog.text
@@ -48,7 +49,7 @@ def test_create_forwards_to_frontier_and_reuses_session(configured, session, cap
         assert session.post.call_count == 2
     session.close.assert_awaited_once()
     assert session.post.call_args.args[0] == "http://frontier:8000/internal/crawls"
-    assert session.post.call_args.kwargs["json"] == {"seed_urls": ["https://example.com/"]}
+    assert session.post.call_args.kwargs["json"] == {"seed_urls": ["https://example.com"]}
     assert "test-key" not in repr(session.post.call_args)
     assert "test-key" not in caplog.text
 
@@ -65,7 +66,9 @@ def test_missing_configuration_fails_closed(monkeypatch, session, configured_key
     session.post.assert_not_called()
 
 
-@pytest.mark.parametrize("urls", [[], ["not-a-url"], ["ftp://example.com"]])
+@pytest.mark.parametrize("urls", [[], ["not-a-url"], ["ftp://example.com"],
+    ["https://example.com/a b"], ["https://example.com/a\\b"],
+    ["https://user:pass@example.com/"], ["https://example.com/\n"]])
 def test_invalid_urls_are_rejected(configured, session, urls):
     with TestClient(app) as client:
         response = client.post("/crawls", headers={"X-API-Key": "test-key"}, json={"start_urls": urls})
@@ -73,12 +76,79 @@ def test_invalid_urls_are_rejected(configured, session, urls):
     session.post.assert_not_called()
 
 
+@pytest.mark.parametrize("count,status", [(100, 201), (101, 422)])
+def test_seed_count_limit(configured, session, count, status):
+    upstream = MagicMock(status=201)
+    upstream.json = AsyncMock(return_value={"crawl_id": "27f7b568-a357-44d2-a7fc-b4144bdf379e"})
+    session.post.return_value.__aenter__ = AsyncMock(return_value=upstream)
+    session.post.return_value.__aexit__ = AsyncMock(return_value=None)
+    with TestClient(app) as client:
+        response = client.post("/crawls", headers={"X-API-Key": "test-key"},
+                               json={"start_urls": ["https://example.com/"] * count})
+    assert response.status_code == status
+    assert session.post.call_count == (1 if status == 201 else 0)
+
+
+@pytest.mark.parametrize("length,status", [(2084, 201), (4096, 201), (4097, 422)])
+def test_seed_length_limit(configured, session, length, status):
+    upstream = MagicMock(status=201)
+    upstream.json = AsyncMock(return_value={"crawl_id": "27f7b568-a357-44d2-a7fc-b4144bdf379e"})
+    session.post.return_value.__aenter__ = AsyncMock(return_value=upstream)
+    session.post.return_value.__aexit__ = AsyncMock(return_value=None)
+    prefix = "https://example.com/"
+    with TestClient(app) as client:
+        response = client.post("/crawls", headers={"X-API-Key": "test-key"},
+                               json={"start_urls": [prefix + "a" * (length - len(prefix))]})
+    assert response.status_code == status
+    assert session.post.call_count == (1 if status == 201 else 0)
+
+
+def test_configured_limits_are_enforced(configured, session, monkeypatch):
+    monkeypatch.setenv("API_MAX_START_URLS", "2")
+    monkeypatch.setenv("MAX_URL_LENGTH", "30")
+    with TestClient(app) as client:
+        for urls in [["https://example.com/"] * 3, ["https://example.com/" + "x" * 11]]:
+            assert client.post("/crawls", headers={"X-API-Key": "test-key"},
+                               json={"start_urls": urls}).status_code == 422
+    session.post.assert_not_called()
+
+
+def test_one_invalid_url_rejects_entire_batch(configured, session):
+    with TestClient(app) as client:
+        response = client.post("/crawls", headers={"X-API-Key": "test-key"},
+                               json={"start_urls": ["https://example.com/", "https://example.com/a b"]})
+    assert response.status_code == 422
+    session.post.assert_not_called()
+
+
+@pytest.mark.parametrize("name,value", [("API_MAX_START_URLS", "0"), ("MAX_URL_LENGTH", "16385"),
+                                        ("MAX_URL_LENGTH", "not-a-number")])
+def test_invalid_limit_configuration_fails_startup(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match="Invalid API limit configuration"), TestClient(app):
+        pass
+
+
+@pytest.mark.parametrize("url", ["https://example.com/" + "a" * 2064,
+                                 "https://example.com/путь?b=2&a=1#fragment"])
+def test_original_valid_url_is_forwarded_without_normalization(configured, session, url):
+    upstream = MagicMock(status=201)
+    upstream.json = AsyncMock(return_value={"crawl_id": "27f7b568-a357-44d2-a7fc-b4144bdf379e"})
+    session.post.return_value.__aenter__ = AsyncMock(return_value=upstream)
+    session.post.return_value.__aexit__ = AsyncMock(return_value=None)
+    with TestClient(app) as client:
+        response = client.post("/crawls", headers={"X-API-Key": "test-key"}, json={"start_urls": [url]})
+    assert response.status_code == 201
+    assert session.post.call_args.kwargs["json"] == {"seed_urls": [url]}
+
+
 def test_frontier_connection_error_is_sanitized(configured, session):
     session.post.side_effect = TimeoutError("secret detail")
     with TestClient(app) as client:
         response = client.post("/crawls", headers={"X-API-Key": "test-key"}, json={"start_urls": ["https://example.com"]})
-    assert response.status_code == 502
+    assert response.status_code == 504
     assert response.json() == {"detail": "Frontier unavailable"}
+    session.post.assert_called_once()
 
 
 @pytest.mark.parametrize("error", [json.JSONDecodeError("bad", "x", 0), aiohttp.ContentTypeError(None, (), message="bad type")])

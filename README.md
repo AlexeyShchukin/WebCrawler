@@ -20,7 +20,23 @@ uv sync --all-groups
 
 ## Services
 
-- `api-service`: public API for crawl control, status, and search.
+- [`api-service`](services/api-service/README.md): public API for crawl control, status, and search.
 - `frontier-service`: URL scheduling, deduplication, and link graph storage.
 - `fetcher-service`: scalable HTTP worker.
 - `content-service`: HTML extraction, keyword persistence, and search indexing.
+
+## Local API
+
+Copy `.env.example` to `.env` and configure local credentials. Before starting
+the service stack, complete the database bootstrap and verified Elasticsearch
+index provisioning in the [Content startup guide](services/content-service/README.md#configuration-and-startup).
+Then start the API and its dependencies from the repository root:
+
+```powershell
+docker compose --env-file .env --profile services up -d --build api
+```
+
+The public API is available at `http://127.0.0.1:8000`. See the
+[API Service guide](services/api-service/README.md) for configuration, endpoint
+examples, rate limits, and error responses. Its `/health` endpoint checks the API
+process; `/docs` and `/openapi.json` describe the HTTP interface.

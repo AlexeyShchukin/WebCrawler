@@ -49,7 +49,7 @@ def test_invalid_page_id_is_rejected(content):
     session.get.assert_not_called()
 
 
-@pytest.mark.parametrize("status,expected", [(404, 404), (302, 502), (500, 502), (503, 502)])
+@pytest.mark.parametrize("status,expected", [(404, 404), (302, 502), (500, 502), (503, 503)])
 def test_content_status_mapping(content, status, expected):
     _, upstream = content
     upstream.status = status
@@ -88,7 +88,7 @@ def test_timeout_is_sanitized(content):
     session.get.side_effect = TimeoutError("private detail")
     with TestClient(app) as client:
         response = client.get(f"/pages/{PAGE_ID}")
-    assert response.status_code == 502
+    assert response.status_code == 504
     assert "private detail" not in response.text
 
 

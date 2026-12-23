@@ -53,7 +53,7 @@ def test_invalid_id_is_rejected_without_calling_frontier(upstream):
     session.get.assert_not_called()
 
 
-@pytest.mark.parametrize("upstream_status, expected", [(404, 404), (500, 502), (302, 502)])
+@pytest.mark.parametrize("upstream_status, expected", [(404, 404), (500, 502), (302, 502), (503, 503)])
 def test_upstream_status_is_mapped(upstream, upstream_status, expected):
     _, response = upstream
     response.status = upstream_status
@@ -76,7 +76,7 @@ def test_frontier_timeout_returns_502(upstream):
     session.get.side_effect = TimeoutError("private detail")
     with TestClient(app) as client:
         response = client.get(f"/crawls/{CRAWL_ID}")
-    assert response.status_code == 502
+    assert response.status_code == 504
     assert "private detail" not in response.text
 
 
