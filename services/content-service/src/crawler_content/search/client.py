@@ -40,6 +40,21 @@ class InvalidIndexResponseError(RuntimeError):
     """Elasticsearch did not confirm the requested document and version."""
 
 
+def _search_highlights(hit: Mapping[str, Any]) -> list[str] | None:
+    raw = hit.get("highlight")
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping) or any(key not in {"title", "text"} for key in raw):
+        raise InvalidSearchDocumentError("Search highlights are invalid")
+    fragments: list[str] = []
+    for field in ("title", "text"):
+        values = raw.get(field, [])
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            raise InvalidSearchDocumentError("Search highlights are invalid")
+        fragments.extend(value for value in values if len(value) <= 500)
+    return fragments[:3] or None
+
+
 def validate_index_receipt(receipt: object, index: str, page_id: str, version: int) -> None:
     """Require a successful receipt for the exact submitted projection."""
     if (not isinstance(receipt, Mapping) or receipt.get("_index") != index
@@ -90,6 +105,15 @@ class SearchClient:
             track_total_hits=True,
             allow_partial_search_results=False,
             source_includes=["page_id", "crawl_id", "url", "title"],
+            highlight={
+                "encoder": "html",
+                "pre_tags": ["<em>"],
+                "post_tags": ["</em>"],
+                "fields": {
+                    "title": {"fragment_size": 100, "number_of_fragments": 3},
+                    "text": {"fragment_size": 100, "number_of_fragments": 3},
+                },
+            },
         )
         result = getattr(result, "body", result)
         try:
@@ -118,7 +142,8 @@ class SearchClient:
                 crawl_id=hit["_source"]["crawl_id"],
                 url=hit["_source"]["url"],
                 title=hit["_source"]["title"],
-                score=hit["_score"]
+                score=hit["_score"],
+                highlights=_search_highlights(hit),
             )
                      for hit in raw_hits]
             return SearchResponse(items=items, total=total["value"], limit=query.limit, offset=query.offset)
