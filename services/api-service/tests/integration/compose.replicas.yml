@@ -1,0 +1,44 @@
+services:
+  fixture:
+    command: ["python", "/api-test/replica_origin.py"]
+    volumes:
+      - ../../../api-service/tests/integration:/api-test:ro
+    environment:
+      PYTHONPATH: /content-test:/test
+  fetcher:
+    environment:
+      FETCH_CONCURRENCY: "1"
+      ORIGIN_REQUESTS_PER_SECOND: "2"
+  fetcher-replica:
+    image: content-audit-e2e-fetcher
+    stop_grace_period: 30s
+    environment:
+      RABBITMQ_USER: content_e2e_broker
+      RABBITMQ_PASSWORD: content-e2e-broker-only
+      RABBITMQ_HOST: fixture
+      RABBITMQ_PORT: "5673"
+      REDIS_PASSWORD: content-e2e-redis-only
+      REDIS_HOST: redis
+      OBJECT_STORAGE_ENDPOINT: http://minio:9000
+      OBJECT_STORAGE_ACCESS_KEY: content-e2e-minio
+      OBJECT_STORAGE_SECRET_KEY: content-e2e-minio-only
+      OBJECT_STORAGE_BUCKET: content-e2e-raw
+      FRONTIER_INTERNAL_URL: http://fixture:8080
+      FETCH_CONCURRENCY: "1"
+      ORIGIN_REQUESTS_PER_SECOND: "2"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      fixture:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      control: null
+      origin:
+        ipv4_address: 93.184.217.4

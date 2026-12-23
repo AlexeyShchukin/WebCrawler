@@ -1,0 +1,24 @@
+services:
+  api:
+    image: content-audit-e2e-api
+    build:
+      context: ../../../..
+      dockerfile: services/api-service/Dockerfile
+    environment:
+      ADMIN_API_KEY: content-e2e-api-only
+      FRONTIER_INTERNAL_URL: http://frontier:8000
+      CONTENT_INTERNAL_URL: http://content:8000
+    ports:
+      - "127.0.0.1:29883:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    depends_on:
+      frontier:
+        condition: service_healthy
+      content:
+        condition: service_healthy
+    networks:
+      - control
