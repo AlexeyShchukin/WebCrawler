@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from conftest import mock_json_response
 from fastapi.testclient import TestClient
 
 from crawler_api.app import app
@@ -12,9 +13,10 @@ def test_session_is_shared_and_closed_after_upstream_error(monkeypatch):
     monkeypatch.setenv("CONTENT_INTERNAL_URL", "http://content:8000")
     session = MagicMock()
     session.close = AsyncMock()
-    upstream = MagicMock(status=200)
+    upstream = mock_json_response(status=200)
     upstream.json = AsyncMock(return_value={
-        "crawl_id": CRAWL_ID, "state": "running", "url_counts": {"queued": 1},
+        "crawl_id": CRAWL_ID, "state": "running",
+        "url_counts": {"queued": 1, "fetching": 0, "downloaded": 0, "fetched": 0, "failed": 0, "skipped": 0},
     })
     context = session.get.return_value
     context.__aenter__ = AsyncMock(return_value=upstream)

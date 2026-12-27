@@ -4,7 +4,7 @@
 
 The system crawls public HTML pages from one or more seed URLs, builds a directed link graph, extracts page text and keywords, and provides full-text search.
 
-The architecture uses four independently deployable services. Every service has its own Python project, dependency lock file, virtual environment, Docker image, and runtime configuration. RabbitMQ transports asynchronous crawl work. PostgreSQL stores authoritative crawler and content data. Redis coordinates outbound HTTP policy across Fetcher replicas. Object storage retains raw fetched content. Elasticsearch serves the content search index.
+The architecture uses four independently deployable services. Every service has its own Python project, dependency lock file, virtual environment, Docker image, and runtime configuration. RabbitMQ transports asynchronous crawl work. PostgreSQL stores authoritative crawler and content data. Redis coordinates outbound HTTP policy across Fetcher replicas and API rate limits across API workers and replicas. Object storage retains raw fetched content. Elasticsearch serves the content search index.
 
 ## Goals
 
@@ -39,7 +39,8 @@ flowchart LR
     Content -->|read content_ref| Objects
     Content --> ContentDB[(PostgreSQL\ncontent_db)]
     Content --> ES[(Elasticsearch)]
-    Fetcher --> Redis[(Redis\norigin policy state)]
+    Fetcher --> Redis[(Redis\ncoordination state)]
+    API --> Redis
     Content -->|links.extracted| Broker
     Content -->|page.processed| Broker
     Content -->|page.failed| Broker
@@ -57,6 +58,8 @@ flowchart LR
 7. Frontier saves graph edges, admits only new URLs, and marks processed pages as fetched.
 8. The API Service retrieves search and page data from Content's internal HTTP API and crawl status from Frontier.
 
+The API allows up to 0.5 seconds for Redis admission and 9.5 seconds for an internal HTTP request. Frontier crawl and Content read operations have an 8-second deadline, including at most 2 seconds to acquire a database connection; Content search limits Elasticsearch to 7 seconds. API does not retry crawl creation: after a timeout a transaction might already be committed. Check status if the crawl ID is known; otherwise operator investigation is required before deciding whether to resubmit, which can create a duplicate.
+
 ## Technology Choices
 
 | Technology | Role | Reason                                                                                   |
@@ -70,7 +73,7 @@ flowchart LR
 | Alembic | Schema migrations | Versioned, reviewable database migrations                                                |
 | PostgreSQL | Authoritative data | URL uniqueness, crawl state, graph edges, page metadata                                  |
 | Elasticsearch | Content search index | Full-text search, relevance scoring, highlighting                                        |
-| Redis | Fetcher coordination | Atomic per-origin rate limiting and circuit-breaker state across replicas                |
+| Redis | Fetcher and API coordination | Atomic origin policy and shared API rate limits |
 | aioboto3 + S3-compatible object storage | Raw fetched content | Async S3 client; keeps raw HTML out of RabbitMQ; MinIO provides the local implementation |
 | selectolax | HTML parsing | Fast, lightweight HTML parsing                                                           |
 | Docker Compose | Local and single-host deployment | Reproducible service and infrastructure startup                                          |
@@ -313,7 +316,7 @@ Fetcher calculates a suggested retry delay only after a retryable fetch-executio
 
 ### Internal service APIs
 
-Frontier exposes `POST /internal/crawls` and `GET /internal/crawls/{crawl_id}`. Content exposes `GET /internal/search` and `GET /internal/pages/{page_id}`. These endpoints are reachable only on their dedicated internal Docker networks; the API Service validates the public request, forwards it, and returns the response. Neither API request handler queries a service-owned database or Elasticsearch directly. Docker Compose also separates Frontier/PostgreSQL, Content/PostgreSQL, RabbitMQ, object storage, Fetcher/Redis, and Content/Elasticsearch onto dedicated internal networks. Fetcher joins a non-internal egress network for public website requests. API alone joins a separate non-internal `api_ingress` bridge to publish its port on localhost. This network also permits API outbound connections. API must use its network access only for its service responsibilities and must not fetch crawl URLs or bypass Fetcher's URL and SSRF protections; network-level egress enforcement is required if that separation must be enforced beyond application policy.
+Frontier exposes `POST /internal/crawls` and `GET /internal/crawls/{crawl_id}`. Content exposes `GET /internal/search` and `GET /internal/pages/{page_id}`. The internal HTTP servers listen on all container interfaces and are reachable from shared service networks; Frontier enforces role-specific credentials on each internal route; the API Service validates the public request, forwards it, and returns the response. Neither API request handler queries a service-owned database or Elasticsearch directly. Docker Compose also separates Frontier/PostgreSQL, Content/PostgreSQL, RabbitMQ, object storage, API/Redis, Fetcher/Redis, and Content/Elasticsearch onto dedicated internal networks. Fetcher joins a non-internal egress network for public website requests. API alone joins a separate non-internal `api_ingress` bridge to publish its port on localhost. This network also permits API outbound connections. API must use its network access only for its service responsibilities and must not fetch crawl URLs or bypass Fetcher's URL and SSRF protections; network-level egress enforcement is required if that separation must be enforced beyond application policy.
 
 ### Content controls
 
@@ -326,11 +329,13 @@ Frontier exposes `POST /internal/crawls` and `GET /internal/crawls/{crawl_id}`. 
 ### API controls
 
 - Validate URL count, search length, page size, and filter values with Pydantic.
+- API checks the administrative key before reading crawl request bodies and limits actual body bytes with `API_MAX_CRAWL_BODY_BYTES` (default 5,242,880; range 1–5,242,880). Invalid UTF-8 returns 400, invalid JSON or data returns 422, and an oversized body returns 413.
+- API bounds decoded internal HTTP response bodies while streaming. Defaults are 65,536 bytes for Frontier creation and status, 16,777,216 bytes for Content search, and 4,194,304 bytes for Content page details. Oversized responses return 502. These limits are independently configurable and can reject otherwise valid large Content responses.
 - API limits crawl creation to `API_MAX_START_URLS` seed URLs per request (default 100). API and Frontier use the same `MAX_URL_LENGTH` setting for input URLs; Frontier also checks the normalized URL.
-- Require `ADMIN_API_KEY` for crawl creation and other write operations.
+- Require `ADMIN_API_KEY` for crawl creation and other write operations. API uses a distinct `API_INTERNAL_SECRET` only for Frontier crawl creation and status. Fetcher uses `FETCHER_INTERNAL_SECRET` only for Frontier lease operations. Frontier verifies both distinct secrets and authorizes each route by role. Missing or invalid credentials return 401; a valid credential for the wrong role returns 403. Missing, blank, or identical server credentials result in 503. Protect the internal network and credential transport; Compose service HTTP is not encrypted. Rotate credentials with a coordinated service restart and never include them in logs.
 - Keep service-to-service endpoints on the internal Docker network.
 - Avoid logging query parameters that can contain sensitive values.
-- API applies per-client fixed-window limits in one process: 10 crawl creations, 60 searches, and 120 combined page and crawl-status reads per minute by default. It returns 429 with `Retry-After` when a limit is exceeded. The limiter has a bounded 10,000-entry capacity and fails closed for new client buckets until a window expires. Health checks are exempt. Its state is process-local, so run one API worker and replica; distributed limiting is required before scaling API. The container disables proxy-header processing; a trusted proxy requires an explicit client-IP policy.
+- API applies per-client fixed-window limits shared across workers and replicas through Redis: 10 crawl creations, 60 searches, and 120 combined page and crawl-status reads per minute by default. It returns 429 with `Retry-After` when a limit is exceeded. The limiter has a shared 10,000-entry capacity and fails closed for new client buckets until a window expires. Health checks are exempt. If Redis is unavailable, limited operations return 503. Redis ACLs isolate API rate-limit keys from Fetcher origin-policy keys. API connects to Redis over a dedicated internal network. The container disables proxy-header processing; a trusted proxy requires an explicit client-IP policy. One Redis instance remains a shared point of failure. Restart after an unexpected Redis crash can lose recent counter updates.
 
 ### Broker controls
 
@@ -643,12 +648,21 @@ All runtime configuration is supplied through environment variables. Secrets are
 | `ELASTICSEARCH_INDEX` | Content | Name of the active Elasticsearch index, required for managed startup and the rebuild CLI |
 | `ELASTICSEARCH_INDEX_UUID` | Content | Expected index UUID, required only by the managed service to verify index identity |
 | `REDIS_URL` | Fetcher | Shared origin policy state |
+| `API_REDIS_HOST` | API | Redis host for shared API rate limits |
+| `API_REDIS_PASSWORD` | API, Redis | Separate API Redis ACL credential |
 | `OBJECT_STORAGE_ENDPOINT` | Fetcher, Content | S3-compatible storage endpoint; MinIO locally |
 | `OBJECT_STORAGE_ACCESS_KEY` | Fetcher, Content | Object-storage access key |
 | `OBJECT_STORAGE_SECRET_KEY` | Fetcher, Content | Object-storage secret key |
 | `OBJECT_STORAGE_BUCKET` | Fetcher, Content | Private bucket for raw fetched HTML |
 | `RAW_CONTENT_RETENTION_DAYS` | MinIO init job | Raw HTML retention period; default `30` days |
 | `ADMIN_API_KEY` | API | Protect crawler write operations |
+| `API_INTERNAL_SECRET` | API, Frontier | API-role service credential for Frontier crawl endpoints |
+| `FETCHER_INTERNAL_SECRET` | Fetcher, Frontier | Fetcher-role service credential for Frontier lease endpoints |
+| `API_FRONTIER_CREATE_MAX_RESPONSE_BYTES` | API | Maximum decoded Frontier creation response; default `65536` bytes |
+| `API_FRONTIER_STATUS_MAX_RESPONSE_BYTES` | API | Maximum decoded Frontier status response; default `65536` bytes |
+| `API_CONTENT_SEARCH_MAX_RESPONSE_BYTES` | API | Maximum decoded Content search response; default `16777216` bytes |
+| `API_CONTENT_PAGE_MAX_RESPONSE_BYTES` | API | Maximum decoded Content page response; default `4194304` bytes |
+| `API_MAX_CRAWL_BODY_BYTES` | API | Maximum crawl request body bytes; default `5242880`; range 1–5242880 |
 | `API_MAX_START_URLS` | API | Maximum seed URLs in one crawl creation request; default `100` |
 | `API_RATE_CREATE_PER_MINUTE` | API | Crawl creation requests per client per minute; default `10` |
 | `API_RATE_SEARCH_PER_MINUTE` | API | Search requests per client per minute; default `60` |

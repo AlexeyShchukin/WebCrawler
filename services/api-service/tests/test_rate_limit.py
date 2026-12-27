@@ -1,48 +1,38 @@
-from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from fastapi.testclient import TestClient
 
 from crawler_api.app import app
-from crawler_api.rate_limit import RateLimiter
+from crawler_api.settings import ApiLimits
 
 
-def test_window_counts_clients_and_expires():
-    now = [100.0]
-    limiter = RateLimiter(max_entries=10, clock=lambda: now[0])
-    assert limiter.check("a", "search", 2) is None
-    assert limiter.check("a", "search", 2) is None
-    assert limiter.check("a", "search", 2) == 60
-    assert limiter.check("b", "search", 2) is None
-    assert limiter.check("a", "create", 2) is None
-    now[0] += 60
-    assert limiter.check("a", "search", 2) is None
+def test_redis_failure_returns_503_without_calling_upstream(monkeypatch):
+    from crawler_api import app as api_app
 
+    class FailedLimiter:
+        def __init__(self, redis):
+            pass
 
-def test_capacity_fails_closed_until_entries_expire():
-    now = [0.0]
-    limiter = RateLimiter(max_entries=1, clock=lambda: now[0])
-    assert limiter.check("a", "search", 2) is None
-    assert limiter.check("b", "search", 2) == 60
-    assert limiter.check("a", "search", 2) is None
-    now[0] = 60
-    assert limiter.check("b", "search", 2) is None
+        async def check(self, client, bucket, limit):
+            raise TimeoutError("sensitive diagnostics")
 
-
-def test_concurrent_requests_cannot_exceed_limit():
-    limiter = RateLimiter(max_entries=10, clock=lambda: 0.0)
-    with ThreadPoolExecutor(max_workers=20) as executor:
-        results = list(executor.map(lambda _: limiter.check("a", "search", 10), range(100)))
-    assert results.count(None) == 10
-    assert results.count(60) == 90
+    monkeypatch.setattr(api_app, "RedisRateLimiter", FailedLimiter)
+    session = MagicMock(close=AsyncMock())
+    with patch("aiohttp.ClientSession", return_value=session), TestClient(app) as client:
+        response = client.get("/search?q=word")
+        assert response.status_code == 503
+        assert "sensitive" not in response.text
+        session.get.assert_not_called()
+        assert client.get("/health").status_code == 200
 
 
 @pytest.mark.parametrize("bucket,limit", [("create", 10), ("search", 60), ("read", 120)])
-def test_default_limits(bucket, limit):
-    limiter = RateLimiter(clock=lambda: 0.0)
-    assert all(limiter.check("a", bucket, limit) is None for _ in range(limit))
-    assert limiter.check("a", bucket, limit) == 60
+def test_default_limits(bucket, limit, monkeypatch):
+    for name in ("API_RATE_CREATE_PER_MINUTE", "API_RATE_SEARCH_PER_MINUTE", "API_RATE_READ_PER_MINUTE"):
+        monkeypatch.delenv(name, raising=False)
+    assert getattr(ApiLimits.from_environment(), f"rate_{bucket}_per_minute") == limit
 
 
 @pytest.mark.parametrize("name,value", [("API_RATE_SEARCH_PER_MINUTE", "0"),
@@ -66,18 +56,32 @@ def test_endpoint_limit_blocks_upstream_and_ignores_forwarded_header(monkeypatch
     monkeypatch.setenv("CONTENT_INTERNAL_URL", "http://content:8000")
     session = MagicMock()
     session.close = AsyncMock()
-    session.get.side_effect = session.post.side_effect = ConnectionError("test")
-    with patch("aiohttp.ClientSession", return_value=session), TestClient(app, raise_server_exceptions=False) as client:
+    session.get.side_effect = session.post.side_effect = aiohttp.ClientConnectionError("test")
+    with patch("aiohttp.ClientSession", return_value=session), TestClient(app) as client:
         kwargs = {"headers": {"X-API-Key": "test-key", "X-Forwarded-For": "1.1.1.1"}}
         if method == "post":
             kwargs["json"] = {"start_urls": ["https://example.com/"]}
-        getattr(client, method)(route, **kwargs)
+        assert getattr(client, method)(route, **kwargs).status_code == 502
         kwargs["headers"]["X-Forwarded-For"] = "2.2.2.2"
         result = getattr(client, method)(route, **kwargs)
         assert result.status_code == 429
         assert int(result.headers["retry-after"]) > 0
         assert client.get("/health").status_code == 200
     assert session.get.call_count + session.post.call_count == 1
+
+
+def test_page_and_crawl_reads_share_budget(monkeypatch):
+    monkeypatch.setenv("API_RATE_READ_PER_MINUTE", "2")
+    monkeypatch.delenv("FRONTIER_INTERNAL_URL", raising=False)
+    monkeypatch.delenv("CONTENT_INTERNAL_URL", raising=False)
+    identifier = "27f7b568-a357-44d2-a7fc-b4144bdf379e"
+    with TestClient(app) as client:
+        assert client.get(f"/pages/{identifier}").status_code == 503
+        assert client.get(f"/crawls/{identifier}").status_code == 503
+        response = client.get(f"/pages/{identifier}")
+        assert response.status_code == 429
+        assert int(response.headers["retry-after"]) > 0
+        assert client.get("/health").status_code == 200
 
 
 def test_different_client_addresses_have_independent_budgets(monkeypatch):

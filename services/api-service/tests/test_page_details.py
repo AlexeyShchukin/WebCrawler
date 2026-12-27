@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from conftest import mock_json_response
 from fastapi.testclient import TestClient
 
 from crawler_api.app import app
@@ -17,7 +18,7 @@ def content(monkeypatch):
     monkeypatch.setenv("CONTENT_INTERNAL_URL", "http://content:8000")
     session = MagicMock()
     session.close = AsyncMock()
-    response = MagicMock(status=200)
+    response = mock_json_response(status=200)
     response.json = AsyncMock(return_value={
         "page_id": PAGE_ID, "crawl_id": "39f7b568-a357-44d2-a7fc-b4144bdf379e",
         "url": "https://example.com/", "canonical_url": None, "title": "Example",
@@ -72,6 +73,58 @@ def test_invalid_page_details_return_502(content, field, value):
     with TestClient(app) as client:
         response = client.get(f"/pages/{PAGE_ID}")
     assert response.status_code == 502
+
+
+@pytest.mark.parametrize("field,value", [
+    ("http_status", "200"), ("http_status", True), ("http_status", 200.0),
+    ("fetched_at", 0), ("fetched_at", "0"), ("indexed_at", 1), ("indexed_at", "1"),
+    ("fetched_at", "2026-12-20"), ("fetched_at", "2026-12-20T12:00:00"),
+])
+def test_page_rejects_invalid_json_field_types(content, field, value):
+    _, upstream = content
+    upstream.json.return_value[field] = value
+    with TestClient(app) as client:
+        response = client.get(f"/pages/{PAGE_ID}")
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Content unavailable"}
+
+
+@pytest.mark.parametrize("level", ["response", "keyword"])
+def test_page_rejects_unknown_fields(content, level):
+    _, upstream = content
+    body = upstream.json.return_value
+    (body if level == "response" else body["keywords"][0])["unexpected"] = "private"
+    with TestClient(app) as client:
+        response = client.get(f"/pages/{PAGE_ID}")
+    assert response.status_code == 502
+    assert "private" not in response.text
+
+
+@pytest.mark.parametrize("score", ["0.75", True, False, None])
+def test_page_rejects_non_numeric_keyword_scores(content, score):
+    _, upstream = content
+    upstream.json.return_value["keywords"][0]["score"] = score
+    with TestClient(app) as client:
+        assert client.get(f"/pages/{PAGE_ID}").status_code == 502
+
+
+@pytest.mark.parametrize("score", [1, 0.75])
+def test_page_accepts_integer_and_float_keyword_scores(content, score):
+    _, upstream = content
+    upstream.json.return_value["keywords"][0]["score"] = score
+    with TestClient(app) as client:
+        response = client.get(f"/pages/{PAGE_ID}")
+    assert response.status_code == 200
+    assert response.json()["keywords"][0]["score"] == score
+
+
+@pytest.mark.parametrize("timestamp", ["2026-12-20T12:00:00Z", "2026-12-20T12:00:00+00:00",
+                                       "2026-12-20T12:00:00.123456Z"])
+def test_page_accepts_utc_timestamps(content, timestamp):
+    _, upstream = content
+    upstream.json.return_value.update(fetched_at=timestamp, indexed_at=timestamp)
+    with TestClient(app) as client:
+        assert client.get(f"/pages/{PAGE_ID}").status_code == 200
 
 
 @pytest.mark.parametrize("error", [json.JSONDecodeError("invalid", "x", 0), aiohttp.ContentTypeError(None, ())])

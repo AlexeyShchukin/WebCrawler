@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from conftest import mock_json_response
 from fastapi.testclient import TestClient
 
 from crawler_api.app import app
@@ -13,7 +14,7 @@ def content(monkeypatch):
     monkeypatch.setenv("CONTENT_INTERNAL_URL", "http://content:8000")
     session = MagicMock()
     session.close = AsyncMock()
-    response = MagicMock(status=200)
+    response = mock_json_response(status=200)
     response.json = AsyncMock(return_value={
         "items": [{"page_id": "27f7b568-a357-44d2-a7fc-b4144bdf379e",
                    "crawl_id": "39f7b568-a357-44d2-a7fc-b4144bdf379e",
@@ -35,6 +36,48 @@ def test_search_is_public_and_returns_content_results(content, monkeypatch):
     assert response.status_code == 200
     assert response.json() == upstream.json.return_value
     session.get.assert_called_once_with("http://content:8000/internal/search", params={"q": "example", "limit": 20, "offset": 0}, allow_redirects=False)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("total", False), ("total", "1"), ("total", 1.0),
+    ("limit", "20"), ("limit", True), ("offset", "0"), ("offset", False),
+])
+def test_search_rejects_non_integer_metadata(content, field, value):
+    _, upstream = content
+    upstream.json.return_value[field] = value
+    with TestClient(app) as client:
+        response = client.get("/search?q=example")
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Content unavailable"}
+
+
+@pytest.mark.parametrize("level", ["response", "item"])
+def test_search_rejects_unknown_fields(content, level):
+    _, upstream = content
+    body = upstream.json.return_value
+    (body if level == "response" else body["items"][0])["unexpected"] = "private"
+    with TestClient(app) as client:
+        response = client.get("/search?q=example")
+    assert response.status_code == 502
+    assert "private" not in response.text
+
+
+@pytest.mark.parametrize("score", ["1.0", True, False, None])
+def test_search_rejects_non_numeric_scores(content, score):
+    _, upstream = content
+    upstream.json.return_value["items"][0]["score"] = score
+    with TestClient(app) as client:
+        assert client.get("/search?q=example").status_code == 502
+
+
+@pytest.mark.parametrize("score", [1, 1.5])
+def test_search_accepts_integer_and_float_scores(content, score):
+    _, upstream = content
+    upstream.json.return_value["items"][0]["score"] = score
+    with TestClient(app) as client:
+        response = client.get("/search?q=example")
+    assert response.status_code == 200
+    assert response.json()["items"][0]["score"] == score
 
 
 @pytest.mark.parametrize("limit,offset", [(1, 0), (100, 9900), (1, 9999)])
@@ -107,13 +150,27 @@ def test_too_many_items_are_rejected(content):
     assert response.status_code == 502
 
 
-@pytest.mark.parametrize("returned_limit,returned_offset", [(2, 5), (1, 6)])
-def test_mismatched_page_metadata_is_rejected(content, returned_limit, returned_offset):
+@pytest.mark.parametrize("returned_limit,returned_offset,expected", [(1, 5, 200), (2, 5, 502), (1, 6, 502)])
+def test_page_metadata(content, returned_limit, returned_offset, expected):
     _, upstream = content
-    upstream.json.return_value.update(limit=returned_limit, offset=returned_offset)
+    upstream.json.return_value.update(items=[], total=0, limit=returned_limit, offset=returned_offset)
     with TestClient(app) as client:
         response = client.get("/search", params={"q": "example", "limit": 1, "offset": 5})
-    assert response.status_code == 502
+    assert response.status_code == expected
+
+
+@pytest.mark.parametrize("highlights,expected", [
+    (None, 200), (["x" * 500] * 3, 200), (["x"] * 4, 502),
+    (["x" * 501], 502), ("invalid", 502), ([1], 502),
+])
+def test_highlight_contract(content, highlights, expected):
+    _, upstream = content
+    upstream.json.return_value["items"][0]["highlights"] = highlights
+    with TestClient(app) as client:
+        response = client.get("/search?q=example")
+    assert response.status_code == expected
+    if expected == 200:
+        assert response.json()["items"][0]["highlights"] == highlights
 
 
 @pytest.mark.parametrize("query", ["", "   ", "x" * 501, '"   "'])

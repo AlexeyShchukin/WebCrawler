@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from conftest import mock_json_response
 from fastapi.testclient import TestClient
 
 from crawler_api.app import app
@@ -16,7 +17,7 @@ def upstream(monkeypatch):
     monkeypatch.setenv("FRONTIER_INTERNAL_URL", "http://frontier:8000")
     session = MagicMock()
     session.close = AsyncMock()
-    response = MagicMock(status=200)
+    response = mock_json_response(status=200)
     response.json = AsyncMock(return_value={
         "crawl_id": CRAWL_ID, "state": "running", "url_counts": COUNTS.copy(),
     })
@@ -32,7 +33,8 @@ def test_status_is_public_and_forwards_frontier_response(upstream):
         response = client.get(f"/crawls/{CRAWL_ID}")
     assert response.status_code == 200
     assert response.json() == {"crawl_id": CRAWL_ID, "state": "running", "url_counts": COUNTS}
-    session.get.assert_called_once_with(f"http://frontier:8000/internal/crawls/{CRAWL_ID}", allow_redirects=False)
+    session.get.assert_called_once_with(f"http://frontier:8000/internal/crawls/{CRAWL_ID}",
+                                        headers={"X-Internal-Secret": "test-internal-secret"}, allow_redirects=False)
 
 
 def test_completed_status_is_forwarded(upstream):
@@ -43,6 +45,60 @@ def test_completed_status_is_forwarded(upstream):
         result = client.get(f"/crawls/{CRAWL_ID}")
     assert result.status_code == 200
     assert result.json() == {"crawl_id": CRAWL_ID, "state": "completed", "url_counts": counts}
+
+
+@pytest.mark.parametrize("field", list(COUNTS))
+@pytest.mark.parametrize("invalid", ["missing", -1, "1", True, 1.0, None])
+def test_invalid_counter_is_rejected(upstream, field, invalid):
+    _, response = upstream
+    counts = response.json.return_value["url_counts"]
+    if invalid == "missing":
+        del counts[field]
+    else:
+        counts[field] = invalid
+    with TestClient(app) as client:
+        result = client.get(f"/crawls/{CRAWL_ID}")
+    assert result.status_code == 502
+
+
+@pytest.mark.parametrize("mutation", ["state", "extra_top", "extra_counts", "running_empty", "completed_active"])
+def test_invalid_status_contract_is_rejected(upstream, mutation):
+    _, response = upstream
+    body = response.json.return_value
+    if mutation == "state":
+        body["state"] = "unknown"
+    elif mutation == "extra_top":
+        body["unexpected"] = 1
+    elif mutation == "extra_counts":
+        body["url_counts"]["unexpected"] = 0
+    elif mutation == "running_empty":
+        body["url_counts"]["queued"] = 0
+    else:
+        body["state"] = "completed"
+    with TestClient(app) as client:
+        assert client.get(f"/crawls/{CRAWL_ID}").status_code == 502
+
+
+def test_completed_status_with_failures_is_forwarded(upstream):
+    _, response = upstream
+    counts = dict(COUNTS, queued=0, failed=2)
+    response.json.return_value = {"crawl_id": CRAWL_ID, "state": "completed", "url_counts": counts}
+    with TestClient(app) as client:
+        result = client.get(f"/crawls/{CRAWL_ID}")
+    assert result.status_code == 200
+    assert result.json()["url_counts"] == counts
+
+
+@pytest.mark.parametrize("field", ["queued", "fetching", "downloaded"])
+def test_running_when_each_active_state_has_work(upstream, field):
+    _, response = upstream
+    counts = dict.fromkeys(COUNTS, 0)
+    counts[field] = 1
+    response.json.return_value = {"crawl_id": CRAWL_ID, "state": "running", "url_counts": counts}
+    with TestClient(app) as client:
+        result = client.get(f"/crawls/{CRAWL_ID}")
+    assert result.status_code == 200
+    assert result.json()["url_counts"] == counts
 
 
 def test_invalid_id_is_rejected_without_calling_frontier(upstream):
@@ -71,7 +127,7 @@ def test_invalid_frontier_body_returns_502(upstream, body):
     assert result.status_code == 502
 
 
-def test_frontier_timeout_returns_502(upstream):
+def test_frontier_timeout_returns_504(upstream):
     session, _ = upstream
     session.get.side_effect = TimeoutError("private detail")
     with TestClient(app) as client:
@@ -103,6 +159,15 @@ def test_mismatched_crawl_id_returns_502(upstream):
 def test_missing_frontier_configuration_returns_503(upstream, monkeypatch):
     session, _ = upstream
     monkeypatch.delenv("FRONTIER_INTERNAL_URL")
+    with TestClient(app) as client:
+        response = client.get(f"/crawls/{CRAWL_ID}")
+    assert response.status_code == 503
+    session.get.assert_not_called()
+
+
+def test_missing_internal_secret_fails_closed(upstream, monkeypatch):
+    session, _ = upstream
+    monkeypatch.delenv("API_INTERNAL_SECRET")
     with TestClient(app) as client:
         response = client.get(f"/crawls/{CRAWL_ID}")
     assert response.status_code == 503

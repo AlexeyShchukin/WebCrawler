@@ -64,23 +64,23 @@ services:
   redis:
     restart: unless-stopped
     image: redis:8-alpine
-    command:
-      - sh
-      - -c
-      - exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"
+    command: ["sh", "/etc/redis/bootstrap.sh"]
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      API_REDIS_PASSWORD: ${API_REDIS_PASSWORD:?set API_REDIS_PASSWORD in .env}
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+      - ./infrastructure/redis/bootstrap.sh:/etc/redis/bootstrap.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 20
     networks:
       - fetcher_redis
+      - api_redis
 
   minio:
     restart: unless-stopped
@@ -150,14 +150,25 @@ services:
       dockerfile: services/api-service/Dockerfile
     environment:
       ADMIN_API_KEY: ${ADMIN_API_KEY:?set ADMIN_API_KEY in .env}
+      API_REDIS_HOST: redis
+      WEB_CONCURRENCY: ${API_WORKERS:-1}
+      API_REDIS_PASSWORD: ${API_REDIS_PASSWORD:?set API_REDIS_PASSWORD in .env}
+      API_INTERNAL_SECRET: ${API_INTERNAL_SECRET:?set API_INTERNAL_SECRET in .env}
       FRONTIER_INTERNAL_URL: http://frontier:8000
       CONTENT_INTERNAL_URL: http://content:8000
+      API_MAX_CRAWL_BODY_BYTES: ${API_MAX_CRAWL_BODY_BYTES:-5242880}
+      API_FRONTIER_CREATE_MAX_RESPONSE_BYTES: ${API_FRONTIER_CREATE_MAX_RESPONSE_BYTES:-65536}
+      API_FRONTIER_STATUS_MAX_RESPONSE_BYTES: ${API_FRONTIER_STATUS_MAX_RESPONSE_BYTES:-65536}
+      API_CONTENT_SEARCH_MAX_RESPONSE_BYTES: ${API_CONTENT_SEARCH_MAX_RESPONSE_BYTES:-16777216}
+      API_CONTENT_PAGE_MAX_RESPONSE_BYTES: ${API_CONTENT_PAGE_MAX_RESPONSE_BYTES:-4194304}
       API_MAX_START_URLS: ${API_MAX_START_URLS:-100}
       API_RATE_CREATE_PER_MINUTE: ${API_RATE_CREATE_PER_MINUTE:-10}
       API_RATE_SEARCH_PER_MINUTE: ${API_RATE_SEARCH_PER_MINUTE:-60}
       API_RATE_READ_PER_MINUTE: ${API_RATE_READ_PER_MINUTE:-120}
       MAX_URL_LENGTH: ${MAX_URL_LENGTH:-4096}
     depends_on:
+      redis:
+        condition: service_healthy
       frontier:
         condition: service_started
       content:
@@ -172,6 +183,7 @@ services:
       - api_frontier
       - api_content
       - api_ingress
+      - api_redis
 
   frontier-migrate:
     profiles: ["services"]
@@ -199,6 +211,8 @@ services:
       context: .
       dockerfile: services/frontier-service/Dockerfile
     environment:
+      API_INTERNAL_SECRET: ${API_INTERNAL_SECRET:?set API_INTERNAL_SECRET in .env}
+      FETCHER_INTERNAL_SECRET: ${FETCHER_INTERNAL_SECRET:?set FETCHER_INTERNAL_SECRET in .env}
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       FRONTIER_DATABASE_HOST: postgres
@@ -255,6 +269,7 @@ services:
       OBJECT_STORAGE_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
       OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-crawler-raw-content}
       FRONTIER_INTERNAL_URL: http://frontier:8000
+      FETCHER_INTERNAL_SECRET: ${FETCHER_INTERNAL_SECRET:?set FETCHER_INTERNAL_SECRET in .env}
       FETCH_CONCURRENCY: ${FETCH_CONCURRENCY:-10}
       FETCH_LEASE_SECONDS: ${FETCH_LEASE_SECONDS:-120}
       HTTP_CONNECT_TIMEOUT_SECONDS: ${HTTP_CONNECT_TIMEOUT_SECONDS:-10}
@@ -370,6 +385,8 @@ networks:
   rabbitmq:
     internal: true
   object_storage:
+    internal: true
+  api_redis:
     internal: true
   fetcher_redis:
     internal: true

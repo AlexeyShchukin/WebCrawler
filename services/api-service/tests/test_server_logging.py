@@ -18,6 +18,7 @@ def test_server_command_does_not_log_sensitive_requests(monkeypatch, capsys):
     assert args[:2] == ["uvicorn", "crawler_api.app:app"]
     assert "--no-proxy-headers" in args
     monkeypatch.setenv("ADMIN_API_KEY", "configured-secret")
+    monkeypatch.setenv("API_INTERNAL_SECRET", "internal-secret-marker")
     monkeypatch.setenv("CONTENT_INTERNAL_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("FRONTIER_INTERNAL_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("API_RATE_SEARCH_PER_MINUTE", "1")
@@ -49,6 +50,19 @@ def test_server_command_does_not_log_sensitive_requests(monkeypatch, capsys):
             except HTTPError as error:
                 status = error.code
             assert status == expected
+        for data, content_type, expected in [
+            (b"private-body-marker\xff", "text/plain", 400),
+            (b'{"start_urls":["https://example.test/private-url-marker\\ud800"]}', "application/json", 422),
+            (b'{"start_urls":[1e400]}', "application/json", 422),
+        ]:
+            request = Request(base + "/crawls", data=data,
+                              headers={"X-API-Key": "configured-secret", "Content-Type": content_type})
+            try:
+                with urlopen(request, timeout=3) as response:
+                    status = response.status
+            except HTTPError as error:
+                status = error.code
+            assert status == expected
     finally:
         server.should_exit = True
         thread.join(timeout=5)
@@ -60,3 +74,7 @@ def test_server_command_does_not_log_sensitive_requests(monkeypatch, capsys):
     assert "private-search-marker" not in logs
     assert "configured-secret" not in logs
     assert "bad-secret" not in logs
+    assert "internal-secret-marker" not in logs
+    assert "private-body-marker" not in logs
+    assert "private-url-marker" not in logs
+    assert "Traceback" not in logs
