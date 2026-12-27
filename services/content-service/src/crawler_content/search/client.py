@@ -1,5 +1,6 @@
 """Safe creation and validation of the Content search index."""
 
+import asyncio
 import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -22,6 +23,9 @@ from crawler_content.schemas import (
 )
 from crawler_content.search.mapping import search_index_mapping
 from crawler_content.settings import ContentSettings, ManagedContentSettings
+
+_HIGHLIGHT_MAX_ANALYZED_OFFSET = 1_000_000
+_SEARCH_TIMEOUT_SECONDS = 7.0
 
 
 class IncompatibleMappingError(RuntimeError):
@@ -96,25 +100,28 @@ class SearchClient:
         }
         if query.crawl_id is not None:
             clauses["filter"] = [{"term": {"crawl_id": str(query.crawl_id)}}]
-        result = await self._client.search(
-            index=self._index,
-            query={"bool": clauses},
-            size=query.limit,
-            from_=query.offset,
-            sort=[{"_score": "desc"}, {"page_id": "asc"}],
-            track_total_hits=True,
-            allow_partial_search_results=False,
-            source_includes=["page_id", "crawl_id", "url", "title"],
-            highlight={
-                "encoder": "html",
-                "pre_tags": ["<em>"],
-                "post_tags": ["</em>"],
-                "fields": {
-                    "title": {"fragment_size": 100, "number_of_fragments": 3},
-                    "text": {"fragment_size": 100, "number_of_fragments": 3},
+        async with asyncio.timeout(_SEARCH_TIMEOUT_SECONDS):
+            result = await self._client.search(
+                index=self._index,
+                query={"bool": clauses},
+                size=query.limit,
+                from_=query.offset,
+                sort=[{"_score": "desc"}, {"page_id": "asc"}],
+                timeout="7s",
+                track_total_hits=True,
+                allow_partial_search_results=False,
+                source_includes=["page_id", "crawl_id", "url", "title"],
+                highlight={
+                    "max_analyzed_offset": _HIGHLIGHT_MAX_ANALYZED_OFFSET,
+                    "encoder": "html",
+                    "pre_tags": ["<em>"],
+                    "post_tags": ["</em>"],
+                    "fields": {
+                        "title": {"fragment_size": 100, "number_of_fragments": 3},
+                        "text": {"fragment_size": 100, "number_of_fragments": 3},
+                    },
                 },
-            },
-        )
+            )
         result = getattr(result, "body", result)
         try:
             if not isinstance(result, Mapping):
@@ -328,6 +335,17 @@ class SearchClient:
         defaults = index_info.get("defaults", {}) if isinstance(index_info, Mapping) else None
         if not isinstance(settings, Mapping) or not isinstance(defaults, Mapping):
             raise IncompatibleMappingError("Search index settings are invalid")
+        highlight_limit = settings.get(
+            "index.highlight.max_analyzed_offset", defaults.get("index.highlight.max_analyzed_offset")
+        )
+        if isinstance(highlight_limit, bool) or not isinstance(highlight_limit, (str, int)):
+            raise IncompatibleMappingError("Search index highlight limit is invalid")
+        try:
+            highlight_limit = int(highlight_limit)
+        except ValueError as error:
+            raise IncompatibleMappingError("Search index highlight limit is invalid") from error
+        if highlight_limit < _HIGHLIGHT_MAX_ANALYZED_OFFSET:
+            raise IncompatibleMappingError("Search index highlight limit is too small")
         value = settings.get("index.max_result_window", defaults.get("index.max_result_window"))
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise IncompatibleMappingError("Search index result window is invalid")

@@ -4,6 +4,8 @@ Consumes fetched HTML pages, extracts text, links, and keywords, persists conten
 
 `CONTENT_MAX_KEYWORDS` limits the number of keywords extracted per page. It accepts values from 1 to 1000 and defaults to 50. This setting does not truncate keywords already stored for previously processed pages.
 
+Internal API operations used by the public API have an 8-second deadline, including at most 2 seconds to acquire a PostgreSQL connection. Timeout cancellation rolls back unfinished transactions; an interrupted commit can have an uncertain outcome. Content search additionally limits Elasticsearch to 7 seconds. These limits do not change background worker pool settings.
+
 ## Configuration and startup
 
 Managed startup requires a migrated `content_db`, the separately provisioned `content_runtime` and `content_migrator` logins, and a previously validated concrete Elasticsearch index. Use the existing privileged Content bootstrap after revision `0002` to transfer ownership before upgrading to `0003`; provision passwords through the deployment's secret mechanism. The migration job runs as `content_migrator`, while Content runs as `content_runtime`. Never use the bootstrap credentials for the runtime service. The bootstrap is not run automatically by Compose.
@@ -78,6 +80,8 @@ These read-only endpoints are intended for the API Service on the internal netwo
 - `GET /internal/pages/{page_id}` reads Content PostgreSQL and returns indexed page metadata and ordered keyword/score pairs. Missing, incomplete, and failed pages return 404. Raw HTML, extracted page text, object-storage references, and internal diagnostics are not included.
 
 Invalid parameters return 422. An unavailable required backend returns 503 with a sanitized message; a search document missing required fields returns a sanitized 500. Search depends on Elasticsearch, while page details depend on PostgreSQL; neither endpoint silently falls back to the other backend. Indexed results are near-real-time and may not appear until Elasticsearch refreshes its index.
+
+Content analyzes at most 1,000,000 characters per highlighted field. This bound affects only highlight generation, not indexed text or search matching: a document matching beyond the bound remains in results and may have `highlights: null`. The Elasticsearch index setting `index.highlight.max_analyzed_offset` must be at least 1,000,000; Content checks it at startup.
 
 Titles, URLs, and keywords originate from untrusted pages and must be escaped for their output context. Highlights contain HTML-escaped text and `<em>` markers; consumers must allow only these markers when rendering HTML.
 
