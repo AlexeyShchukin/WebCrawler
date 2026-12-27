@@ -1,5 +1,6 @@
 """Internal API routes for Frontier's crawl and fetch-lease operations."""
 
+import asyncio
 from typing import Annotated
 from uuid import UUID
 
@@ -9,9 +10,12 @@ from crawler_contracts import (
     PageFetchedEvent,
 )
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.routing import APIRoute
 from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from crawler_frontier.api.auth import require_api, require_fetcher
 from crawler_frontier.application.crawl_service import CrawlNotFoundError, CrawlService
 from crawler_frontier.application.fetch_lease_service import (
     FetchLeaseService,
@@ -29,10 +33,30 @@ from crawler_frontier.schemas import (
     FetchLeaseSubmitRequest,
 )
 
-router = APIRouter()
+_INTERNAL_OPERATION_TIMEOUT_SECONDS = 8.0
+_POOL_ACQUIRE_TIMEOUT_SECONDS = 2.0
 
 
-@router.post("/internal/fetch-leases/claim", response_model=FetchLeaseResponse)
+class CrawlDeadlineRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        if not self.path.startswith("/internal/crawls"):
+            return handler
+
+        async def bounded(request):
+            try:
+                async with asyncio.timeout(_INTERNAL_OPERATION_TIMEOUT_SECONDS):
+                    return await handler(request)
+            except (TimeoutError, SQLAlchemyError, OSError) as error:
+                raise HTTPException(status_code=503, detail="Frontier unavailable") from error
+
+        return bounded
+
+
+router = APIRouter(route_class=CrawlDeadlineRoute)
+
+
+@router.post("/internal/fetch-leases/claim", response_model=FetchLeaseResponse, dependencies=[Depends(require_fetcher)])
 async def claim_fetch_lease(
     request: FetchLeaseRequest,
     http_request: Request,
@@ -47,7 +71,7 @@ async def claim_fetch_lease(
     return FetchLeaseResponse(owner_token=grant.owner_token, lease_until=grant.lease_until)
 
 
-@router.post("/internal/fetch-leases/renew", response_model=FetchLeaseResponse)
+@router.post("/internal/fetch-leases/renew", response_model=FetchLeaseResponse, dependencies=[Depends(require_fetcher)])
 async def renew_fetch_lease(
     request: FetchLeaseRenewRequest,
     http_request: Request,
@@ -65,7 +89,7 @@ async def renew_fetch_lease(
     return FetchLeaseResponse(owner_token=grant.owner_token, lease_until=grant.lease_until)
 
 
-@router.post("/internal/fetch-leases/submit", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/internal/fetch-leases/submit", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_fetcher)])
 async def submit_fetch_lease(
     request: FetchLeaseSubmitRequest,
     http_request: Request,
@@ -99,6 +123,7 @@ async def submit_fetch_lease(
     "/internal/crawls",
     response_model=CreatedCrawlResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api)],
 )
 async def create_crawl(
     payload: CreateCrawlRequest,
@@ -110,6 +135,7 @@ async def create_crawl(
         created = await CrawlService(session, http_request.app.state.frontier_policy).create_crawl(
             payload.seed_urls,
             additional_allowed_hosts=payload.additional_allowed_hosts,
+            connection_timeout=_POOL_ACQUIRE_TIMEOUT_SECONDS,
         )
     except UrlValidationError as error:
         raise HTTPException(
@@ -119,7 +145,7 @@ async def create_crawl(
     return CreatedCrawlResponse(crawl_id=created.crawl_id)
 
 
-@router.get("/internal/crawls/{crawl_id}", response_model=CrawlStatusResponse)
+@router.get("/internal/crawls/{crawl_id}", response_model=CrawlStatusResponse, dependencies=[Depends(require_api)])
 async def get_crawl_status(
     crawl_id: UUID,
     http_request: Request,
@@ -127,6 +153,8 @@ async def get_crawl_status(
 ) -> CrawlStatusResponse:
     """Report a crawl's derived scheduling status without mutating it."""
     try:
+        async with asyncio.timeout(_POOL_ACQUIRE_TIMEOUT_SECONDS):
+            await session.connection()
         crawl_status = await CrawlService(
             session, http_request.app.state.frontier_policy
         ).get_crawl_status(crawl_id=crawl_id)

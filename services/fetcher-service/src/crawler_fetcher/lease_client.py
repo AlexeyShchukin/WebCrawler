@@ -44,11 +44,13 @@ class FrontierLeaseClient:
             session: aiohttp.ClientSession,
             base_url: str,
             *,
+            internal_secret: str = "",
             sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     ) -> None:
         self._session = session
         self._base_url = base_url.rstrip("/")
         self._sleep = sleep
+        self._internal_secret = internal_secret
 
     async def claim(
             self,
@@ -156,10 +158,17 @@ class FrontierLeaseClient:
     ) -> LeaseResponse | None:
         async with self._session.post(
                 f"{self._base_url}/internal/fetch-leases/{operation}",
-                json=payload
+                json=payload,
+                headers={"X-Internal-Secret": self._internal_secret},
+                allow_redirects=False,
         ) as response:
             if response.status == 409:
                 raise LeaseLostError()
+            if 300 <= response.status < 400:
+                raise aiohttp.ClientResponseError(
+                    response.request_info, response.history, status=response.status,
+                    message="Unexpected Frontier redirect",
+                )
             response.raise_for_status()
             if not expect_json:
                 return None

@@ -19,6 +19,8 @@ every dependency. Compose checks this endpoint and restarts the process when it
 exits, including after a consumer failure; an unhealthy status alone does not
 restart the container.
 
+Configure `FETCHER_INTERNAL_SECRET` to the Fetcher-role credential accepted by Frontier. It is sent only with Frontier lease requests. Missing or invalid credentials cause lease calls to fail; this credential must differ from the API and public administrative keys.
+
 The object-storage settings `OBJECT_STORAGE_ENDPOINT`, `OBJECT_STORAGE_ACCESS_KEY`,
 `OBJECT_STORAGE_SECRET_KEY`, and `OBJECT_STORAGE_BUCKET` are required. For the
 broker and Redis, provide `RABBITMQ_URL` and `REDIS_URL`, or provide separate

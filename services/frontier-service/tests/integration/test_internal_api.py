@@ -17,6 +17,17 @@ from crawler_frontier.domain.state_machine import UrlStatus
 from crawler_frontier.models import Crawl, CrawlUrl, OutboxEvent
 
 
+@pytest.fixture(autouse=True)
+def internal_secrets(monkeypatch):
+    monkeypatch.setenv("API_INTERNAL_SECRET", "frontier-api-test-only")
+    monkeypatch.setenv("FETCHER_INTERNAL_SECRET", "frontier-fetcher-test-only")
+
+
+async def _test_auth_header(request):
+    role = "frontier-fetcher-test-only" if request.url.path.startswith("/internal/fetch-leases/") else "frontier-api-test-only"
+    request.headers["X-Internal-Secret"] = role
+
+
 async def _serve_over_tcp(app):
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
@@ -46,7 +57,7 @@ async def test_create_crawl_and_report_its_status(
 
     crawl_id: UUID | None = None
     try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://frontier") as client:
+        async with httpx.AsyncClient(event_hooks={"request": [_test_auth_header]}, transport=transport, base_url="http://frontier") as client:
             created_response = await client.post(
                 "/internal/crawls",
                 json={
@@ -99,7 +110,7 @@ async def test_internal_crawl_endpoints_validate_input_and_return_not_found(
     app.state.frontier_policy = FrontierPolicy()
     transport = httpx.ASGITransport(app=app)
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://frontier") as client:
+    async with httpx.AsyncClient(event_hooks={"request": [_test_auth_header]}, transport=transport, base_url="http://frontier") as client:
         invalid_response = await client.post("/internal/crawls", json={"seed_urls": []})
         missing_response = await client.get("/internal/crawls/00000000-0000-0000-0000-000000000000")
 
@@ -124,7 +135,7 @@ async def test_fetch_lease_routes_claim_renew_submit_and_reject_stale_owner(sess
         "fetch_attempt": 1,
         "owner_token": str(uuid4()),
     }
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://frontier") as client:
+    async with httpx.AsyncClient(event_hooks={"request": [_test_auth_header]}, transport=httpx.ASGITransport(app=app), base_url="http://frontier") as client:
         claim = await client.post("/internal/fetch-leases/claim", json=identity)
         assert claim.status_code == 200
         owner_token = claim.json()["owner_token"]
@@ -167,7 +178,7 @@ async def test_submit_is_idempotent_when_real_http_client_loses_first_response(s
     identity = {"crawl_id": str(created.crawl_id), "url_id": str(url.id), "fetch_attempt": 1}
     server, task, base_url = await _serve_over_tcp(app)
     try:
-        async with httpx.AsyncClient(base_url=base_url) as client:
+        async with httpx.AsyncClient(event_hooks={"request": [_test_auth_header]}, base_url=base_url) as client:
             owner_token = str(uuid4())
             claimed = await client.post("/internal/fetch-leases/claim", json={**identity, "owner_token": owner_token})
             assert claimed.status_code == 200
@@ -202,6 +213,24 @@ async def test_bad_hostname_returns_422_and_creates_no_crawl(session_factory, ho
     app = create_app()
     app.state.session_factory = session_factory
     app.state.frontier_policy = FrontierPolicy()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://frontier") as client:
+    async with httpx.AsyncClient(event_hooks={"request": [_test_auth_header]}, transport=httpx.ASGITransport(app=app), base_url="http://frontier") as client:
         response = await client.post("/internal/crawls", json={"seed_urls": [f"https://{host}/"]})
         assert response.status_code == 422
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "https:example.com/path", "https:/example.com/a", "https:///example.com/a",
+    "https://example.com/\x7f", "https://example.com/\x80",
+])
+async def test_invalid_original_seed_creates_no_crawl_or_outbox(session_factory, url):
+    app = create_app()
+    app.state.session_factory = session_factory
+    app.state.frontier_policy = FrontierPolicy()
+    async with httpx.AsyncClient(event_hooks={"request": [_test_auth_header]}, transport=httpx.ASGITransport(app=app), base_url="http://frontier") as client:
+        response = await client.post("/internal/crawls", json={"seed_urls": ["https://example.com/", url]})
+    assert response.status_code == 422
+    async with session_factory() as session:
+        assert not list(await session.scalars(select(Crawl)))
+        assert not list(await session.scalars(select(OutboxEvent)))

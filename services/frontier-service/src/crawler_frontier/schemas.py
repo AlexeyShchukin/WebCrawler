@@ -1,9 +1,10 @@
 """Pydantic request and response models for Frontier's internal API."""
 
 from datetime import datetime
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class CreateCrawlRequest(BaseModel):
@@ -49,9 +50,29 @@ class FetchLeaseSubmitRequest(FetchLeaseRenewRequest):
     event: dict[str, object]
 
 
+class UrlCounts(BaseModel):
+    """Counts for every persisted URL state."""
+
+    model_config = ConfigDict(extra="forbid")
+    queued: Annotated[int, Field(strict=True, ge=0)]
+    fetching: Annotated[int, Field(strict=True, ge=0)]
+    downloaded: Annotated[int, Field(strict=True, ge=0)]
+    fetched: Annotated[int, Field(strict=True, ge=0)]
+    failed: Annotated[int, Field(strict=True, ge=0)]
+    skipped: Annotated[int, Field(strict=True, ge=0)]
+
+
 class CrawlStatusResponse(BaseModel):
     """The derived Frontier status exposed to the API service."""
 
+    model_config = ConfigDict(extra="forbid")
     crawl_id: UUID
-    state: str
-    url_counts: dict[str, int]
+    state: Literal["running", "completed"]
+    url_counts: UrlCounts
+
+    @model_validator(mode="after")
+    def validate_state(self) -> Self:
+        active = self.url_counts.queued + self.url_counts.fetching + self.url_counts.downloaded
+        if (self.state == "running") != (active > 0):
+            raise ValueError("Crawl state does not match active URL counts")
+        return self

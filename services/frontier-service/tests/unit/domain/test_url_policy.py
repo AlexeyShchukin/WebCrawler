@@ -127,3 +127,24 @@ def test_relative_input_is_validated_before_urljoin(value, max_length):
 def test_urljoin_parse_errors_are_url_validation_errors():
     with pytest.raises(UrlValidationError):
         normalize_url("child", base_url="https://[invalid]/")
+
+
+@pytest.mark.parametrize("value", [
+    "https:example.com/path", "https:/example.com/a", "https:///example.com/a",
+    "https://example.com/\x7f", "https://example.com/\x80",
+    "https://user:pass@example.com/", "https://example.com:99999/",
+    "https://example.com/a b", "https://example.com/a\\b",
+])
+@pytest.mark.parametrize("base", [None, "https://example.test/base/"])
+def test_original_invalid_url_is_rejected(value, base):
+    with pytest.raises(UrlValidationError):
+        normalize_url(value, base_url=base)
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("../about", "https://example.test/about"),
+    ("?q=1", "https://example.test/base/?q=1"),
+    ("//other.test/path", "https://other.test/path"),
+])
+def test_relative_url_still_resolves(value, expected):
+    assert normalize_url(value, base_url="https://example.test/base/") == expected

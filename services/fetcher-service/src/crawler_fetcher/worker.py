@@ -96,7 +96,8 @@ class FetcherWorker:
             )
             self.lease_client = FrontierLeaseClient(
                 lease_session,
-                str(self.settings.frontier_internal_url)
+                str(self.settings.frontier_internal_url),
+                internal_secret=self.settings.fetcher_internal_secret.get_secret_value(),
             )
             self._consumer_tag = await self.publisher.queue.consume(self._consume_message)
             self.dependencies_ready = True

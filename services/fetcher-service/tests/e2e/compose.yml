@@ -112,6 +112,8 @@ services:
   frontier:
     image: fetcher-audit-e2e-frontier
     environment:
+      API_INTERNAL_SECRET: fetcher-e2e-api-internal-only
+      FETCHER_INTERNAL_SECRET: fetcher-e2e-fetcher-internal-only
       <<: *frontier-env
       OUTBOX_POLL_INTERVAL_SECONDS: "0.1"
     ports: ["127.0.0.1:19880:8000"]
@@ -161,6 +163,7 @@ services:
       OBJECT_STORAGE_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       OBJECT_STORAGE_BUCKET: ${OBJECT_STORAGE_BUCKET:-crawler-raw-content}
       FRONTIER_INTERNAL_URL: http://fixture:8080
+      FETCHER_INTERNAL_SECRET: fetcher-e2e-fetcher-internal-only
       ORIGIN_REQUESTS_PER_SECOND: "10"
     ports: ["127.0.0.1:19881:8000"]
     healthcheck:

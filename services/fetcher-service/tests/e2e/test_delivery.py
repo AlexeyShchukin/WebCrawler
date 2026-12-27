@@ -57,6 +57,8 @@ async def eventually(probe, predicate, description, *, timeout=20):
 
 
 async def request_json(session, method, url, *, status=200, **kwargs):
+    if url.startswith(os.getenv("LIVE_FRONTIER_URL", "http://127.0.0.1:19880").rstrip("/") + "/internal/crawls"):
+        kwargs.setdefault("headers", {})["X-Internal-Secret"] = "fetcher-e2e-api-internal-only"
     async with session.request(method, url, **kwargs) as response:
         body = await response.text()
         assert response.status == status, (method, url, response.status, body)

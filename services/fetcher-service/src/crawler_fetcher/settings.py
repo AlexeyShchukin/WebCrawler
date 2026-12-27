@@ -28,6 +28,7 @@ class FetcherSettings(BaseSettings):
     object_storage_secret_key: SecretStr
     object_storage_bucket: Annotated[str, Field(min_length=3, max_length=63)]
     frontier_internal_url: AnyHttpUrl = "http://frontier:8000"
+    fetcher_internal_secret: SecretStr = Field(default=SecretStr(""), exclude=True, repr=False)
     fetch_concurrency: Annotated[int, Field(default=10, ge=1, le=100)]
     fetch_lease_seconds: Annotated[int, Field(default=120, ge=1, le=3600)]
     http_connect_timeout_seconds: Annotated[float, Field(default=10, gt=0, le=120)]
