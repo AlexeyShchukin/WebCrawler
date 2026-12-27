@@ -24,6 +24,7 @@ services:
       OBJECT_STORAGE_SECRET_KEY: content-e2e-minio-only
       OBJECT_STORAGE_BUCKET: content-e2e-raw
       FRONTIER_INTERNAL_URL: http://fixture:8080
+      FETCHER_INTERNAL_SECRET: content-e2e-fetcher-internal-only
       FETCH_CONCURRENCY: "1"
       ORIGIN_REQUESTS_PER_SECOND: "2"
     healthcheck:

@@ -1,4 +1,10 @@
 services:
+  redis:
+    environment:
+      API_REDIS_PASSWORD: content-e2e-api-redis-only
+    command: !override ["sh", "/etc/redis/bootstrap.sh"]
+    volumes:
+      - ../../../../infrastructure/redis/bootstrap.sh:/etc/redis/bootstrap.sh:ro
   api:
     image: content-audit-e2e-api
     build:
@@ -6,6 +12,9 @@ services:
       dockerfile: services/api-service/Dockerfile
     environment:
       ADMIN_API_KEY: content-e2e-api-only
+      API_INTERNAL_SECRET: content-e2e-api-internal-only
+      API_REDIS_HOST: redis
+      API_REDIS_PASSWORD: content-e2e-api-redis-only
       FRONTIER_INTERNAL_URL: http://frontier:8000
       CONTENT_INTERNAL_URL: http://content:8000
     ports:
@@ -16,6 +25,8 @@ services:
       timeout: 5s
       retries: 30
     depends_on:
+      redis:
+        condition: service_healthy
       frontier:
         condition: service_healthy
       content:

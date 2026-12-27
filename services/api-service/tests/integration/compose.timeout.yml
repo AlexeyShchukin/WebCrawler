@@ -1,0 +1,79 @@
+services:
+  postgres:
+    ports: !reset []
+    volumes: !override
+      - ./infrastructure/postgres/init:/docker-entrypoint-initdb.d:ro
+    tmpfs:
+      - /var/lib/postgresql/data
+  rabbitmq:
+    ports: !reset []
+    volumes: !reset []
+    tmpfs:
+      - /var/lib/rabbitmq
+  redis:
+    ports: !reset []
+    volumes: !override
+      - ./infrastructure/redis/bootstrap.sh:/etc/redis/bootstrap.sh:ro
+  minio:
+    ports: !reset []
+    volumes: !reset []
+  elasticsearch:
+    ports: !reset []
+    volumes: !reset []
+    environment:
+      ES_JAVA_OPTS: -Xms256m -Xmx256m
+  api:
+    ports: !override
+      - 127.0.0.1:19883:8000
+    environment:
+      ADMIN_API_KEY: stage10-test-admin
+      API_RATE_CREATE_PER_MINUTE: 1000
+      API_RATE_SEARCH_PER_MINUTE: 1000
+      API_RATE_READ_PER_MINUTE: 1000
+  content:
+    image: api-audit-budget-content:local
+  content-migrate:
+    image: api-audit-budget-content:local
+  content-bootstrap:
+    profiles: [services]
+    image: api-audit-budget-content:local
+    command: [python, /test/bootstrap_db.py]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      CONTENT_DATABASE_HOST: postgres
+      CONTENT_DATABASE_PORT: '5432'
+      CONTENT_DATABASE_NAME: content_db
+      E2E_RUNTIME_PASSWORD: ${CONTENT_RUNTIME_PASSWORD}
+      E2E_MIGRATOR_PASSWORD: ${CONTENT_MIGRATOR_PASSWORD}
+    volumes:
+      - ./services/content-service/tests/e2e:/test:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - content_postgres
+  content-provision:
+    profiles: [services]
+    image: api-audit-budget-content:local
+    command: [python, /test/_audit_budget_provision.py]
+    volumes:
+      - ./services/api-service/tests/integration/provision_timeout_index.py:/test/_audit_budget_provision.py:ro
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - content_elasticsearch
+networks:
+  api_content:
+    ipam:
+      config:
+        - subnet: 198.18.251.0/24
+  fetcher_redis:
+    ipam:
+      config:
+        - subnet: 198.18.252.0/24
+  fetcher_egress:
+    ipam:
+      config:
+        - subnet: 198.18.253.0/24

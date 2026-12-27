@@ -20,7 +20,7 @@ from crawler_api.app import app
 def test_real_content_highlights_through_public_api(monkeypatch):
     endpoint = os.environ["API_TEST_ELASTICSEARCH_URL"].rstrip("/")
     index = "api-highlight-test-" + uuid4().hex
-    crawl_id, page_id = str(uuid4()), str(uuid4())
+    crawl_id, page_id, long_page_id = str(uuid4()), str(uuid4()), str(uuid4())
     mappings = {"mappings": {"properties": {
         "page_id": {"type": "keyword"}, "crawl_id": {"type": "keyword"},
         "title": {"type": "text"}, "text": {"type": "text"}, "keywords": {"type": "keyword"},
@@ -52,6 +52,10 @@ def test_real_content_highlights_through_public_api(monkeypatch):
             "page_id": page_id, "crawl_id": crawl_id, "url": "https://example.com/",
             "title": "<script>alert(1)</script>", "text": "real integrationneedle text", "keywords": [],
         })
+        es_request("PUT", f"/{index}/_doc/{long_page_id}?refresh=true", {
+            "page_id": long_page_id, "crawl_id": crawl_id, "url": "https://example.com/long",
+            "title": "ordinary", "text": "prefix " * 150000 + " integrationneedle", "keywords": [],
+        })
         process = subprocess.Popen([str(python), "-c", script, endpoint, index, str(port)], cwd=content_dir)
         base = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + 20
@@ -69,9 +73,12 @@ def test_real_content_highlights_through_public_api(monkeypatch):
         with TestClient(app) as client:
             response = client.get("/search", params={"q": "integrationneedle", "crawl_id": crawl_id})
         assert response.status_code == 200
-        item = response.json()["items"][0]
-        assert item["page_id"] == page_id
-        assert item["highlights"] == ["real <em>integrationneedle</em> text"]
+        result = response.json()
+        items = {item["page_id"]: item for item in result["items"]}
+        assert result["total"] == 2
+        assert set(items) == {page_id, long_page_id}
+        assert items[page_id]["highlights"] == ["real <em>integrationneedle</em> text"]
+        assert items[long_page_id]["highlights"] is None
     finally:
         if process is not None:
             process.terminate()
