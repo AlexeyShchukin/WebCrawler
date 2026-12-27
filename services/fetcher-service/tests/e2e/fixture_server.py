@@ -188,7 +188,8 @@ async def lease_proxy(request: web.Request) -> web.Response:
     record["forwarded"] = True
     async with request.app[SESSION].post(
         f"{UPSTREAM}{request.path}", data=raw,
-        headers={"Content-Type": request.headers.get("Content-Type", "application/json")},
+        headers={"Content-Type": request.headers.get("Content-Type", "application/json"),
+                 "X-Internal-Secret": request.headers.get("X-Internal-Secret", "")},
         allow_redirects=False,
     ) as response:
         body = await response.read()

@@ -17,6 +17,13 @@ from crawler_content.search.client import SearchClient
 from crawler_content.search.rebuild import rebuild, validate_rebuild
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
+
+
+async def frontier_test_auth(request):
+    expected = httpx.URL(os.environ["CONTENT_E2E_FRONTIER_URL"])
+    if (request.url.scheme, request.url.host, request.url.port) == (expected.scheme, expected.host, expected.port) and request.url.path.startswith("/internal/crawls"):
+        request.headers["X-Internal-Secret"] = "content-e2e-api-internal-only"
+
 LEGACY_IMAGE = "content-pv5-legacy-s7:334719c"
 
 
@@ -75,7 +82,7 @@ async def test_ac5_restore_historical_components_and_0002_schema():
         }
 
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.post(case_url, json={
                 "content_type": "text/html",
                 "body": '<html><title>Legacy checkpoint</title><body>legacyword checkpoint '

@@ -112,3 +112,30 @@ async def test_submit_retries_transport_failure_with_same_event_identity() -> No
     first, second, third = (call.args[1]["event"] for call in client._post.await_args_list)
     assert first["event_id"] == second["event_id"] == third["event_id"] == str(event.event_id)
     assert [call.args[0] for call in sleep.await_args_list] == [0.05, 0.1]
+
+
+@pytest.mark.asyncio
+async def test_lease_client_uses_only_fetcher_secret_and_disables_redirects():
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    response = MagicMock(status=204)
+    session.post.return_value.__aenter__ = AsyncMock(return_value=response)
+    session.post.return_value.__aexit__ = AsyncMock(return_value=None)
+    client = FrontierLeaseClient(session, "http://frontier", internal_secret="fetcher-secret-test")
+    await client._post("submit", {}, expect_json=False)
+    assert session.post.call_args.kwargs["headers"] == {"X-Internal-Secret": "fetcher-secret-test"}
+    assert session.post.call_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_redirect_is_not_accepted_as_successful_submit():
+    from unittest.mock import MagicMock
+
+    session = MagicMock()
+    response = MagicMock(status=302)
+    session.post.return_value.__aenter__ = AsyncMock(return_value=response)
+    session.post.return_value.__aexit__ = AsyncMock(return_value=None)
+    client = FrontierLeaseClient(session, "http://frontier", internal_secret="fetcher-secret-test")
+    with pytest.raises(aiohttp.ClientResponseError):
+        await client._post("submit", {}, expect_json=False)

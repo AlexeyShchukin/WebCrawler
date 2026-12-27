@@ -3,6 +3,7 @@
 import re
 from collections.abc import Iterable
 from ipaddress import IPv6Address
+from unicodedata import category
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from pydantic import AnyHttpUrl, ValidationError
@@ -23,6 +24,10 @@ def normalize_url(value: str, *, base_url: str | None = None, max_length: int = 
     _validate_url_input(value, max_length=max_length)
 
     try:
+        original = urlsplit(value)
+        if original.scheme and (original.scheme.lower() not in _ALLOWED_SCHEMES
+                                or not original.netloc or not original.hostname):
+            raise UrlValidationError("URL has invalid absolute syntax")
         candidate = urljoin(base_url, value) if base_url is not None else value
     except (TypeError, ValueError) as error:
         raise UrlValidationError("URL has invalid syntax") from error
@@ -32,6 +37,8 @@ def normalize_url(value: str, *, base_url: str | None = None, max_length: int = 
         validated = AnyHttpUrl(candidate)
         parsed = urlsplit(candidate)
         port = parsed.port
+        if not parsed.netloc or not parsed.hostname:
+            raise UrlValidationError("URL must include a hostname")
     except (ValidationError, ValueError) as error:
         raise UrlValidationError("URL has an invalid hostname or port") from error
 
@@ -111,7 +118,7 @@ def _validate_url_input(value: object, *, max_length: int) -> None:
         raise UrlValidationError("URL must be a non-empty string")
     if len(value) > max_length:
         raise UrlValidationError("URL exceeds the configured size limit")
-    if any(character.isspace() or ord(character) < 32 for character in value) or "\\" in value:
+    if any(character.isspace() or category(character) == "Cc" for character in value) or "\\" in value:
         raise UrlValidationError("URL must not contain whitespace or control characters")
 
 

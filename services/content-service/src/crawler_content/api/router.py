@@ -1,4 +1,5 @@
 ﻿"""Content's internal search and page-detail endpoints."""
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import UUID
@@ -6,6 +7,7 @@ from uuid import UUID
 from elastic_transport import TransportError
 from elasticsearch import ApiError
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.routing import APIRoute
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,7 +18,25 @@ from crawler_content.search.client import (
     InvalidSearchDocumentError,
 )
 
-router = APIRouter()
+_INTERNAL_OPERATION_TIMEOUT_SECONDS = 8.0
+_POOL_ACQUIRE_TIMEOUT_SECONDS = 2.0
+
+
+class InternalDeadlineRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def bounded(request):
+            try:
+                async with asyncio.timeout(_INTERNAL_OPERATION_TIMEOUT_SECONDS):
+                    return await handler(request)
+            except TimeoutError as error:
+                raise HTTPException(status_code=503, detail="Content unavailable") from error
+
+        return bounded
+
+
+router = APIRouter(route_class=InternalDeadlineRoute)
 
 
 async def content_session(request: Request) -> AsyncIterator[AsyncSession]:
@@ -25,6 +45,8 @@ async def content_session(request: Request) -> AsyncIterator[AsyncSession]:
         raise HTTPException(status_code=503, detail="Page storage unavailable")
     try:
         async with factory() as session:
+            async with asyncio.timeout(_POOL_ACQUIRE_TIMEOUT_SECONDS):
+                await session.connection()
             yield session
     except (SQLAlchemyError, OSError, TimeoutError) as error:
         raise HTTPException(status_code=503, detail="Page storage unavailable") from error

@@ -24,7 +24,7 @@ def page(page_id):
 async def client(search=None, session=None):
     @asynccontextmanager
     async def sessions():
-        yield session or object()
+        yield session or SimpleNamespace(connection=AsyncMock())
     app = create_app(session_factory=sessions, search_client=search)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
         yield http
@@ -150,7 +150,7 @@ async def test_page_query_database_error_is_handled_by_yield_dependency(monkeypa
     @asynccontextmanager
     async def sessions():
         try:
-            yield object()
+            yield SimpleNamespace(connection=AsyncMock())
         except OperationalError as error:
             observed.append(error)
             raise

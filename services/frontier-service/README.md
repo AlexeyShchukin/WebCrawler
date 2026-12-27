@@ -1,10 +1,14 @@
 # Frontier Service
 
+Internal API operations used by the public API have an 8-second deadline, including at most 2 seconds to acquire a PostgreSQL connection. Timeout cancellation rolls back unfinished transactions; an interrupted commit can have an uncertain outcome. Content search additionally limits Elasticsearch to 7 seconds. These limits do not change background worker pool settings.
+
 Owns crawl scheduling, URL normalization, URL deduplication, crawl state, and link graph storage.
 
 Frontier is the only service that decides whether a discovered URL becomes a fetch task.
 
 It also owns the URL state machine, fetch leases, retry limits, URL normalization, and the default seed-host crawl scope.
+
+Configure distinct nonblank `API_INTERNAL_SECRET` and `FETCHER_INTERNAL_SECRET` values. Frontier permits the API credential on crawl creation and status routes and the Fetcher credential on lease routes. Missing or invalid credentials return 401, a valid credential for the wrong role returns 403, and invalid server configuration returns 503. The internal HTTP service is reachable from its shared Docker networks. Protect internal traffic and rotate credentials with a coordinated restart.
 
 Frontier starts from one squashed Alembic initial-schema migration. On an empty
 database, apply it with `alembic upgrade head`. It does not migrate databases

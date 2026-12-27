@@ -1,5 +1,6 @@
 """Frontier application services for crawl creation and URL admission."""
 
+import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
@@ -80,6 +81,7 @@ class CrawlService:
             seed_urls: Iterable[str],
             *,
             additional_allowed_hosts: Iterable[str] = (),
+            connection_timeout: float | None = None,
     ) -> CreatedCrawl:
         """Create a crawl and queue each distinct normalized seed URL."""
         normalized_seed_urls = _normalized_unique_urls(seed_urls, max_length=self._policy.max_url_length)
@@ -90,6 +92,9 @@ class CrawlService:
         allowed_host_set = frozenset(allowed_hosts)
 
         async with self._session.begin():
+            if connection_timeout is not None:
+                async with asyncio.timeout(connection_timeout):
+                    await self._session.connection()
             crawl = Crawl(seed_urls=normalized_seed_urls, allowed_hosts=allowed_hosts)
             self._session.add(crawl)
             await self._session.flush()

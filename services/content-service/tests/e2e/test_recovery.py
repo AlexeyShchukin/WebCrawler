@@ -24,6 +24,13 @@ from crawler_content.search.rebuild import rebuild, validate_rebuild
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 
 
+async def frontier_test_auth(request):
+    expected = httpx.URL(os.environ["CONTENT_E2E_FRONTIER_URL"])
+    if (request.url.scheme, request.url.host, request.url.port) == (expected.scheme, expected.host, expected.port) and request.url.path.startswith("/internal/crawls"):
+        request.headers["X-Internal-Secret"] = "content-e2e-api-internal-only"
+
+
+
 async def compose(*args):
     process = await asyncio.create_subprocess_exec(
         "docker", "compose", "--project-name", "content-audit-e2e",
@@ -78,7 +85,7 @@ async def test_restart_at_durable_boundary_redelivers_original_event(boundary):
     es_paused = False
     gate = None
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             if boundary == "es_outage":
                 assert (await queue_state("page.fetched.content.dlq"))["messages_ready"] == 0
             response = await client.post(case_url, json={
@@ -227,7 +234,7 @@ async def test_snapshot_failure_and_recovery(mode):
     )
     minio_paused = False
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.post(case_url, json={
                 "content_type": "text/html", "body": "<html><body>missing snapshot</body></html>",
             })).status_code == 201
@@ -328,7 +335,7 @@ async def test_outbox_recovers_after_publisher_interruption(boundary):
             deliveries.append((message.message_id, json.loads(message.body)))
 
         await observer.consume(capture, no_ack=True)
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.post(case_url, json={
                 "content_type": "text/html",
                 "body": '<html><body>publisher recovery <a href="page.html">self</a></body></html>',
@@ -414,7 +421,7 @@ async def test_unroutable_dlq_requeues_and_replay_preserves_identity():
     unbound = False
     try:
         assert (await queue_state("page.fetched.content.dlq"))["messages_ready"] == 0
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.post(case_url, json={"content_type": "text/html", "body": "<html>deleted</html>"})).status_code == 201
             created = await client.post(f"{frontier}/internal/crawls", json={"seed_urls": [origin]})
             assert created.status_code == 201
@@ -487,7 +494,7 @@ async def test_rebuild_from_postgres_after_all_raw_snapshots_are_removed():
     stopped = False
     target = f"content-e2e-rebuild-{case}"
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.post(case_url, json={
                 "content_type": "text/html",
                 "body": "<html><title>Rebuild specimen</title><body>rebuild unique snapshotless</body></html>",
@@ -565,7 +572,7 @@ async def test_ac5_pre_b_restore_detects_frontier_event_id_divergence():
     stopped = False
     armed = []
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.post(case_url, json={
                 "content_type": "text/html",
                 "body": '<html><title>Rollback specimen</title><body>checkpoint '
@@ -722,7 +729,7 @@ async def test_ac5_drained_checkpoint_and_previous_index_configuration():
         return output.decode().strip()
 
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.post(case_url, json={
                 "content_type": "text/html",
                 "body": '<html><title>Rollback checkpoint</title><body>restore checkpoint marker '

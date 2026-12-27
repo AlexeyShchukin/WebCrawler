@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from crawler_content.schemas import SearchQuery
-from crawler_content.search.client import SearchClient
+from crawler_content.search.client import InvalidSearchDocumentError, SearchClient
 
 
 def response(page_id, crawl_id):
@@ -56,3 +56,41 @@ async def test_search_empty_result_and_transport_failure():
     transport.search.side_effect = TimeoutError()
     with pytest.raises(TimeoutError):
         await SearchClient(transport, "pages").search(SearchQuery(q="none"))
+
+
+@pytest.mark.asyncio
+async def test_search_returns_bounded_highlights():
+    page_id, crawl_id = uuid4(), uuid4()
+    transport = AsyncMock()
+    payload = response(page_id, crawl_id)
+    payload["hits"]["hits"][0]["highlight"] = {
+        "title": ["&lt;script&gt;<em>term</em>&lt;/script&gt;"],
+        "text": ["<em>term</em> one", "<em>term</em> two", "<em>term</em> three"],
+    }
+    transport.search.return_value = payload
+    result = await SearchClient(transport, "pages").search(SearchQuery(q="term", limit=3, offset=2))
+    assert result.items[0].highlights == [
+        "&lt;script&gt;<em>term</em>&lt;/script&gt;", "<em>term</em> one", "<em>term</em> two",
+    ]
+    assert transport.search.await_args.kwargs["highlight"]["encoder"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_oversized_highlights_are_not_truncated():
+    transport = AsyncMock()
+    payload = response(uuid4(), uuid4())
+    payload["hits"]["hits"][0]["highlight"] = {"text": ["x" * 501, "safe <em>term</em>"]}
+    transport.search.return_value = payload
+    result = await SearchClient(transport, "pages").search(SearchQuery(q="term", limit=3, offset=2))
+    assert result.items[0].highlights == ["safe <em>term</em>"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("highlight", [{"text": "not-a-list"}, {"unknown": ["text"]}, {"title": [42]}])
+async def test_invalid_highlights_are_rejected(highlight):
+    transport = AsyncMock()
+    payload = response(uuid4(), uuid4())
+    payload["hits"]["hits"][0]["highlight"] = highlight
+    transport.search.return_value = payload
+    with pytest.raises(InvalidSearchDocumentError):
+        await SearchClient(transport, "pages").search(SearchQuery(q="term", limit=3, offset=2))

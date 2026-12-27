@@ -150,7 +150,8 @@ async def test_real_search_and_page_http_contract(sessions, isolated_search_inde
         malicious = await http.get("/internal/search", params={"q": "dangerterm"})
         assert malicious.status_code == 200
         item = malicious.json()["items"][0]
-        assert item["title"] == "<script>alert(1)</script>" and item["highlights"] is None
+        assert item["title"] == "<script>alert(1)</script>"
+        assert item["highlights"] == ["<em>dangerterm</em>"]
         assert set(item) == {"page_id", "crawl_id", "url", "title", "score", "highlights"}
         detail = await http.get(f"/internal/pages/{records[0][0]}")
         assert detail.status_code == 200 and detail.json()["keywords"] == [{"term": "searchable", "score": 0.5}]

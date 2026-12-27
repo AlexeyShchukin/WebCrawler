@@ -1,6 +1,7 @@
 import asyncio
 import os
 from dataclasses import dataclass
+from itertools import pairwise
 from uuid import uuid4
 
 import pytest
@@ -85,3 +86,27 @@ async def test_concurrent_success_and_failure_respect_redis_processing_order(sha
     await second.record_failure(origin)
     await first.record_success(origin)
     assert [int(value) for value in await redis.hmget(key, "failures", "cooldown_until")] == [0, 0]
+
+
+
+async def test_two_clients_use_shared_redis_clock_for_admission_spacing(shared_origin):
+    redis, origin = shared_origin
+    other_redis = Redis.from_url(os.environ["TEST_REDIS_URL"])
+    settings = Settings(origin_requests_per_second=2.0)
+    workers = [OriginPolicy(redis, settings), OriginPolicy(other_redis, settings)]
+    key = OriginPolicy.key_for(origin)
+    deadlines = []
+    try:
+        for index in range(4):
+            await workers[index % 2].acquire(origin)
+            next_allowed_at = int(await redis.hget(key, "next_allowed_at"))
+            deadlines.append(next_allowed_at)
+            with pytest.raises(OriginDeferred):
+                await workers[(index + 1) % 2].acquire(origin)
+            assert int(await redis.hget(key, "next_allowed_at")) == next_allowed_at
+            seconds, microseconds = await redis.time()
+            remaining_ms = next_allowed_at - (seconds * 1000 + microseconds // 1000)
+            await asyncio.sleep(max(0, remaining_ms / 1000) + 0.02)
+        assert all(second - first >= 500 for first, second in pairwise(deadlines))
+    finally:
+        await other_redis.aclose()

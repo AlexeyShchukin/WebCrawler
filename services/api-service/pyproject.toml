@@ -9,11 +9,13 @@ dependencies = [
     "crawler-contracts>=0.1.0",
     "fastapi>=0.115,<1",
     "pydantic>=2.10,<3",
+    "redis>=6.4,<7",
     "uvicorn[standard]>=0.34,<1",
 ]
 
 [dependency-groups]
 dev = [
+    "httpx2>=2.18.1",
     "pytest>=8.3,<9",
     "ruff>=0.9,<1",
 ]

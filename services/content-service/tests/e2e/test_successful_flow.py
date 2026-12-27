@@ -13,6 +13,13 @@ from botocore.config import Config
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 
 
+async def frontier_test_auth(request):
+    expected = httpx.URL(os.environ["CONTENT_E2E_FRONTIER_URL"])
+    if (request.url.scheme, request.url.host, request.url.port) == (expected.scheme, expected.host, expected.port) and request.url.path.startswith("/internal/crawls"):
+        request.headers["X-Internal-Secret"] = "content-e2e-api-internal-only"
+
+
+
 async def test_http_charset_survives_fetcher_frontier_and_content():
     if os.environ.get("CONTENT_E2E") != "1":
         pytest.skip("Run through the isolated Content acceptance runner")
@@ -25,7 +32,7 @@ async def test_http_charset_survives_fetcher_frontier_and_content():
     content_db = await asyncpg.connect(host="127.0.0.1", port=25439, user="content_e2e_admin",
                                        password="content-e2e-admin-only", database="content_db")
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             created = await client.post(f"{frontier}/internal/crawls", json={"seed_urls": [origin]})
             assert created.status_code == 201
             crawl_id = UUID(created.json()["crawl_id"])
@@ -80,7 +87,7 @@ async def test_invalid_unicode_emits_content_failure_to_frontier():
     content_db = await asyncpg.connect(host="127.0.0.1", port=25439, user="content_e2e_admin",
                                        password="content-e2e-admin-only", database="content_db")
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             created = await client.post(f"{frontier}/internal/crawls", json={"seed_urls": [origin]})
             assert created.status_code == 201
             crawl_id = UUID(created.json()["crawl_id"])
@@ -127,7 +134,7 @@ async def test_frontier_fetcher_content_graph_and_search():
         password="content-e2e-admin-only", database="content_db",
     )
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, event_hooks={"request": [frontier_test_auth]}) as client:
             assert (await client.get(f"{fixture}/graph/{case}/observations")).status_code == 200
             created = await client.post(f"{frontier}/internal/crawls", json={"seed_urls": [f"{prefix}/start"]})
             assert created.status_code == 201, created.text
